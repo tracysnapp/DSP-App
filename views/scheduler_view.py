@@ -18,6 +18,7 @@ from modules.schedule import (
     apply_standing_schedules_to_df,
     auto_generate_pattern_weekly_schedule,
     generate_discord_schedule,
+    generate_schedule_pdf,
     send_discord_webhook,
 )
 
@@ -299,7 +300,7 @@ def render_scheduler_tab():
                 )
 
         # Action Bar
-        act1, act2, act3 = st.columns([1.2, 1.2, 1])
+        act1, act2, act3, act4 = st.columns([1.1, 1.1, 1, 1])
         with act1:
             if st.button("⚡ Auto-Fill Schedule", use_container_width=True):
                 prev_date = st.session_state["sched_anchor_date"] - datetime.timedelta(days=7)
@@ -329,6 +330,7 @@ def render_scheduler_tab():
             save_sched_btn = st.button(
                 "💾 Save Weekly Schedule", type="primary", use_container_width=True
             )
+        pdf_btn_placeholder = act4.empty()
 
         if not week_sched_df.empty:
             week_sched_df["Total Shifts"] = week_sched_df.apply(
@@ -354,6 +356,34 @@ def render_scheduler_tab():
                 hide_index=True,
                 key=f"sched_editor_{week_key}",
             )
+
+            # Build PDF from current edited grid and render Export to PDF download button
+            pdf_filename = (
+                f"Week {wk_num:02d} Schedule "
+                f"{day_dates[0].strftime('%d')}-{day_dates[6].strftime('%d %b').upper()}.pdf"
+            )
+            try:
+                pdf_bytes = generate_schedule_pdf(
+                    schedule_df=edited_sched,
+                    day_dates=day_dates,
+                    day_headers=day_headers,
+                    week_num=wk_num,
+                    revision_label=f"Week {wk_num:02d} ({yr})",
+                )
+                pdf_btn_placeholder.download_button(
+                    label="📄 Export to PDF",
+                    data=pdf_bytes,
+                    file_name=pdf_filename,
+                    mime="application/pdf",
+                    use_container_width=True,
+                )
+            except ImportError as e:
+                pdf_btn_placeholder.button(
+                    "📄 Export to PDF",
+                    disabled=True,
+                    help=str(e),
+                    use_container_width=True,
+                )
 
             if save_sched_btn:
                 save_cols = ["Driver Name"] + day_headers
