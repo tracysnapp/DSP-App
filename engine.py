@@ -31,7 +31,6 @@ MASTER_PHONES_PATH = os.getenv("MASTER_PHONES_PATH", "master_phones.xlsx")
 CLOSING_CHECKLIST_PATH = os.getenv("CLOSING_CHECKLIST_PATH", "closing_checklist_log.xlsx")
 ACCESS_CODES_PATH = os.getenv("ACCESS_CODES_PATH", "access_codes.xlsx")
 MASTER_DRIVERS_PATH = os.getenv("MASTER_DRIVERS_PATH", "master_drivers.xlsx")
-WEEKLY_SCHEDULE_PATH = os.getenv("WEEKLY_SCHEDULE_PATH", "weekly_schedule.xlsx")
 SCHEDULES_DIR = os.getenv("SCHEDULES_DIR", "schedules")
 LONG_RANGE_PTO_PATH = os.getenv("LONG_RANGE_PTO_PATH", "long_range_pto.xlsx")
 WEEKLY_TARGETS_PATH = os.getenv("WEEKLY_TARGETS_PATH", "weekly_targets.json")
@@ -577,21 +576,20 @@ def load_local_drivers():
     )
 
 
-def get_week_schedule_path(year: int = None, week_num: int = None) -> str:
-    if year is not None and week_num is not None:
-        return f"{SCHEDULES_DIR}/schedule_{int(year)}_W{int(week_num):02d}.xlsx"
-    return WEEKLY_SCHEDULE_PATH
+def get_week_schedule_path(year: int, week_num: int) -> str:
+    return f"{SCHEDULES_DIR}/schedule_{int(year)}_W{int(week_num):02d}.xlsx"
 
 
 @st.cache_data(ttl=60, show_spinner=False)
 def load_local_schedule(year: int = None, week_num: int = None):
-    df = pd.DataFrame()
-    if year is not None and week_num is not None:
-        week_path = get_week_schedule_path(year, week_num)
-        df = load_dataframe_auto(week_path)
+    empty_df = pd.DataFrame(
+        columns=["Driver Name", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    )
+    if year is None or week_num is None:
+        return empty_df
 
-    if df.empty:
-        df = load_dataframe_auto(WEEKLY_SCHEDULE_PATH)
+    week_path = get_week_schedule_path(year, week_num)
+    df = load_dataframe_auto(week_path)
 
     if not df.empty:
         try:
@@ -614,19 +612,13 @@ def load_local_schedule(year: int = None, week_num: int = None):
             return df.copy()
         except Exception:
             pass
-    return pd.DataFrame(
-        columns=["Driver Name", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-    )
+    return empty_df
 
 
-def save_weekly_schedule_to_storage(
-    df: pd.DataFrame, year: int = None, week_num: int = None
-):
-    if df is None or df.empty:
+def save_weekly_schedule_to_storage(df: pd.DataFrame, year: int, week_num: int):
+    if df is None or df.empty or year is None or week_num is None:
         return
-    if year is not None and week_num is not None:
-        safe_save_dataframe(df, get_week_schedule_path(year, week_num))
-    safe_save_dataframe(df, WEEKLY_SCHEDULE_PATH)
+    safe_save_dataframe(df, get_week_schedule_path(year, week_num))
     load_local_schedule.clear()
 
 
@@ -930,3 +922,4 @@ def delete_driver_rescue(row_idx):
         safe_save_dataframe(rescues_df, RESCUES_LOG_PATH, allow_empty=True)
         load_local_rescues_log.clear()
     return rescues_df
+```[cite: 12]
