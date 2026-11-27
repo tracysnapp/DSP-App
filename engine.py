@@ -3,7 +3,6 @@ import io
 import json
 import logging
 import os
-import re
 import tempfile
 from google.cloud import storage
 import pandas as pd
@@ -922,4 +921,3 @@ def delete_driver_rescue(row_idx):
         safe_save_dataframe(rescues_df, RESCUES_LOG_PATH, allow_empty=True)
         load_local_rescues_log.clear()
     return rescues_df
-```[cite: 12]
