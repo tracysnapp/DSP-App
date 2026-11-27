@@ -23,6 +23,7 @@ from modules.schedule import (
 
 SHIFT_OPTIONS = ["", "Driver", "Helper", "OPS-AM", "OPS-PM", "On-Call", "Off", "Rqst Off"]
 DAY_PREFIXES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+DEFAULT_EXPECTED_ROUTES = 40
 
 
 def _get_amazon_week_details(ref_date: datetime.date = None):
@@ -129,12 +130,14 @@ def render_scheduler_tab():
             for i, dh in enumerate(day_headers):
                 with t_cols[i]:
                     default_val = int(
-                        saved_wk_targets.get(dh, saved_wk_targets.get(DAY_PREFIXES[i], 20))
+                        saved_wk_targets.get(
+                            dh, saved_wk_targets.get(DAY_PREFIXES[i], DEFAULT_EXPECTED_ROUTES)
+                        )
                     )
                     new_targets[dh] = st.number_input(
                         dh,
                         min_value=0,
-                        max_value=100,
+                        max_value=150,
                         value=default_val,
                         step=1,
                         key=f"tgt_{week_key}_{i}",
@@ -144,7 +147,16 @@ def render_scheduler_tab():
                 save_weekly_targets_storage(weekly_targets)
                 st.toast("Weekly route targets saved!", icon="🎯")
                 st.rerun()
-        expected_routes_dict = weekly_targets.get(week_key, {dh: 20 for dh in day_headers})
+
+        saved_wk_targets = weekly_targets.get(week_key, {})
+        expected_routes_dict = {
+            dh: int(
+                saved_wk_targets.get(
+                    dh, saved_wk_targets.get(DAY_PREFIXES[i], DEFAULT_EXPECTED_ROUTES)
+                )
+            )
+            for i, dh in enumerate(day_headers)
+        }
 
         # Load or Initialize Week Schedule
         raw_sched = load_local_schedule(year=yr, week_num=wk_num)
@@ -221,16 +233,70 @@ def render_scheduler_tab():
             if not week_sched_df.empty
             else 0
         )
+        total_drivers_wk = (
+            sum((week_sched_df[dh] == "Driver").sum() for dh in day_headers)
+            if not week_sched_df.empty
+            else 0
+        )
+        total_req_wk = sum(expected_routes_dict.values())
         ot_drivers = 0
         if not week_sched_df.empty:
             for _, r in week_sched_df.iterrows():
                 if sum(str(r.get(dh, "")).strip() in work_codes for dh in day_headers) > 4:
                     ot_drivers += 1
 
-        sk1, sk2, sk3 = st.columns(3)
+        sk1, sk2, sk3, sk4 = st.columns(4)
         sk1.metric("Rostered Team Size", len(week_sched_df))
-        sk2.metric("Total Scheduled Shifts", int(total_shifts))
-        sk3.metric("Overtime Risk (>4 Shifts)", ot_drivers)
+        sk2.metric("Weekly Drivers vs. Req", f"{int(total_drivers_wk)} / {int(total_req_wk)}")
+        sk3.metric("Total Work Shifts", int(total_shifts))
+        sk4.metric("Overtime Risk (>4 Shifts)", ot_drivers)
+
+        # Daily Breakdown: Scheduled Drivers vs. Required + Role Breakdown
+        if not week_sched_df.empty:
+            st.markdown("#### 📊 Daily Coverage & Shift Breakdown")
+            cov_cols = st.columns(7)
+            breakdown_rows = []
+            for i, dh in enumerate(day_headers):
+                day_series = week_sched_df[dh].fillna("").astype(str).str.strip()
+                req_cnt = int(expected_routes_dict.get(dh, DEFAULT_EXPECTED_ROUTES))
+                drv_cnt = int((day_series == "Driver").sum())
+                hlp_cnt = int((day_series == "Helper").sum())
+                ops_am_cnt = int((day_series == "OPS-AM").sum())
+                ops_pm_cnt = int((day_series == "OPS-PM").sum())
+                oncall_cnt = int((day_series == "On-Call").sum())
+                off_cnt = int(day_series.isin(["Off", "Rqst Off"]).sum())
+                delta_cnt = drv_cnt - req_cnt
+
+                with cov_cols[i]:
+                    st.metric(
+                        label=f"{dh} Drivers",
+                        value=f"{drv_cnt} / {req_cnt}",
+                        delta=f"{delta_cnt:+d}" if delta_cnt != 0 else "On Target",
+                        delta_color="normal" if delta_cnt >= 0 else "inverse",
+                    )
+                    st.caption(
+                        f"Hlp: **{hlp_cnt}** | AM: **{ops_am_cnt}** | PM: **{ops_pm_cnt}**"
+                    )
+
+                breakdown_rows.append(
+                    {
+                        "Day": dh,
+                        "Drivers (Sched / Req)": f"{drv_cnt} / {req_cnt}",
+                        "Driver Delta": f"{delta_cnt:+d}" if delta_cnt != 0 else "0",
+                        "Helpers": hlp_cnt,
+                        "OPS-AM": ops_am_cnt,
+                        "OPS-PM": ops_pm_cnt,
+                        "On-Call": oncall_cnt,
+                        "Off / PTO": off_cnt,
+                    }
+                )
+
+            with st.expander("📋 Detailed Daily Role Count Table", expanded=False):
+                st.dataframe(
+                    pd.DataFrame(breakdown_rows),
+                    use_container_width=True,
+                    hide_index=True,
+                )
 
         # Action Bar
         act1, act2, act3 = st.columns([1.2, 1.2, 1])
