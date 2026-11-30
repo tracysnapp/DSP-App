@@ -472,7 +472,7 @@ def _build_1730_discord_notice(
             lines.append(f"• {r['Driver Name']} — Show: **{s_val}** (Wave {w_val})")
 
     lines.append("")
-    lines.append(f"📲 **ON-CALL STANDBY ({len(oncalls)}) — Keep Phone Available 07:30–09:00 AM:**")
+    lines.append(f"📲 **ON-CALL STANDBY ({len(oncalls)}) — Keep Phone Available 08:30–11:00 AM:**")
     lines.extend([f"• {o}" for o in oncalls] if oncalls else ["• None"])
 
     if offs:
@@ -780,7 +780,6 @@ def render_scheduler_tab():
                     m5.metric("On-Call Cap (+10%)", int((plan_df["Proposed Shift"] == "On-Call").sum()))
                     m6.metric("Released / Off", int((plan_df["Proposed Shift"] == "Off").sum()))
 
-                    # Hash wave_specs so changing wave times or counts refreshes the plan_editor state
                     wave_cfg_hash = hashlib.md5(
                         str([(w["wave_time"], w["routes"]) for w in wave_specs]).encode("utf-8")
                     ).hexdigest()[:8]
