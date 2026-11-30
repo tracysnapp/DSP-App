@@ -51,7 +51,7 @@ def get_scheduled_not_routed_summary(
     """
     Compares today's Master Driver Schedule against a list of routed driver/helper names
     (from Cortex export or active roster) and returns:
-      - unrouted_df: DataFrame of Drivers/Helpers scheduled today who have NO route assigned
+      - unrouted_df: DataFrame of Drivers/Sweepers/Helpers scheduled today who have NO route assigned
       - routed_unscheduled: List of names assigned a route who were NOT scheduled today
     """
     if schedule_df is None or schedule_df.empty:
@@ -89,6 +89,7 @@ def get_scheduled_not_routed_summary(
 
     all_working_statuses = [
         "DRIVER",
+        "SWEEPER",
         "HELPER",
         "OPS-AM",
         "OPS-PM",
@@ -98,7 +99,7 @@ def get_scheduled_not_routed_summary(
         "STANDBY",
     ]
 
-    unrouted_alert_statuses = ["DRIVER", "HELPER"]
+    unrouted_alert_statuses = ["DRIVER", "SWEEPER", "HELPER"]
 
     scheduled_people = []
     unrouted_records = []
@@ -120,10 +121,12 @@ def get_scheduled_not_routed_summary(
 
         if not is_routed:
             norm_key = _normalize_person_name(d_name)
-            if shift_upper == "DRIVER":
-                expected_note = "Scheduled Driver — Dropped/Unrouted (Sweeper / Rescue / VTO)"
+            if shift_upper == "SWEEPER":
+                expected_note = "Rostered Sweeper (Ready for Sweep / Hot-Swap)"
+            elif shift_upper == "DRIVER":
+                expected_note = "Scheduled Driver — Dropped/Unrouted (Sweeper / Rescue / Call-Out Check)"
             else:
-                expected_note = "Scheduled Helper / Sweeper"
+                expected_note = "Scheduled Helper"
 
             unrouted_records.append(
                 {
@@ -143,7 +146,7 @@ def get_scheduled_not_routed_summary(
 
     unrouted_df = pd.DataFrame(unrouted_records)
     if not unrouted_df.empty:
-        shift_priority = {"DRIVER": 1, "HELPER": 2}
+        shift_priority = {"DRIVER": 1, "SWEEPER": 2, "HELPER": 3}
         unrouted_df["__prio"] = (
             unrouted_df["Scheduled Shift"].str.upper().map(shift_priority).fillna(5)
         )
@@ -196,11 +199,12 @@ def get_prioritized_reserve_drivers(
                 prioritized_options.append((label, h_clean))
                 seen.add(_normalize_person_name(h_clean))
 
-    # 2. Scheduled Drivers / Helpers / On-Call from today's schedule who are NOT yet routed
+    # 2. Scheduled Sweepers / Drivers / Helpers / On-Call from today's schedule who are NOT yet routed
     if schedule_df is not None and not schedule_df.empty:
         day_col = _find_schedule_day_column(schedule_df.columns, day_of_week)
         if day_col and "Driver Name" in schedule_df.columns:
             for priority_shifts, badge in [
+                (["SWEEPER"], "🧹"),
                 (["DRIVER"], "🚨"),
                 (["HELPER"], "🦺"),
                 (["ON-CALL", "ON CALL", "STANDBY"], "🕒"),
