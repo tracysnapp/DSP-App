@@ -1,4 +1,5 @@
 import datetime
+import hashlib
 import math
 import pandas as pd
 import streamlit as st
@@ -223,11 +224,12 @@ def _compute_1730_roster_plan(
     att_penalties: dict,
 ) -> pd.DataFrame:
     """
-    Ranks scheduled Driver/Sweeper/On-Call pool for `target_day_header` and assigns:
-      - Ranks 1..confirmed_routes           -> Driver (allocated to each wave's exact route count; Show = Wave - 30m)
-      - Next round(routes * 0.10)           -> Sweeper (assigned Wave 1 Show Time = Wave 1 - 30m)
-      - Next round(routes * 0.10)           -> On-Call
-      - Remaining scheduled pool            -> Off
+    Ranks scheduled Driver/Sweeper/Helper/On-Call pool for `target_day_header` and assigns:
+      - Scheduled Helpers                    -> Helper (preserved; defaults to Wave 1 Show Time)
+      - Ranks 1..confirmed_routes            -> Driver (allocated to each wave's exact route count; Show = Wave - 30m)
+      - Next round(routes * 0.10)            -> Sweeper (assigned Wave 1 Show Time = Wave 1 - 30m)
+      - Next round(routes * 0.10)            -> On-Call
+      - Remaining scheduled pool             -> Off
     """
     sweeper_cap = int(round(confirmed_routes * 0.10))
     oncall_cap = int(round(confirmed_routes * 0.10))
@@ -243,21 +245,22 @@ def _compute_1730_roster_plan(
             score_map[nm] = sc
 
     day_prefix = target_day_header.split()[0]
-    candidates = []
+    helper_candidates = []
+    route_pool_candidates = []
 
     for _, row in week_sched_df.iterrows():
         name = str(row.get("Driver Name", "")).strip()
         if not name:
             continue
         curr_code = str(row.get(target_day_header, "")).strip()
-        if curr_code not in ["Driver", "Sweeper", "On-Call"]:
+        if curr_code not in ["Driver", "Sweeper", "Helper", "On-Call"]:
             continue
 
         nm_lower = name.lower()
         rule = standing_rules.get(nm_lower, {})
         is_locked = (
             day_prefix in rule.get("days", [])
-            and rule.get("shift", "") in ["Driver", "Sweeper"]
+            and rule.get("shift", "") in ["Driver", "Sweeper", "Helper"]
         )
 
         other_shifts = sum(
@@ -273,6 +276,8 @@ def _compute_1730_roster_plan(
         effective_score = round(base_score - att_pen, 1)
 
         reasons = []
+        if curr_code == "Helper":
+            reasons.append("Scheduled Helper")
         if is_locked:
             reasons.append("Locked Standing Rule")
         if needs_min_shifts:
@@ -280,72 +285,86 @@ def _compute_1730_roster_plan(
         if att_pen > 0:
             reasons.append(f"-{att_pen}pt 30d Attendance")
 
-        candidates.append(
-            {
-                "Driver Name": name,
-                "Current Status": curr_code,
-                "Other Shifts": other_shifts,
-                "Base Score": base_score,
-                "30d Att Penalty": att_pen,
-                "Effective Score": effective_score,
-                "_is_locked": 1 if is_locked else 0,
-                "_needs_min": needs_min_shifts,
-                "Priority Reason": ", ".join(reasons) if reasons else "Performance Rank",
-            }
-        )
+        rec = {
+            "Driver Name": name,
+            "Current Status": curr_code,
+            "Other Shifts": other_shifts,
+            "Base Score": base_score,
+            "30d Att Penalty": att_pen,
+            "Effective Score": effective_score,
+            "_is_locked": 1 if is_locked else 0,
+            "_needs_min": needs_min_shifts,
+            "Priority Reason": ", ".join(reasons) if reasons else "Performance Rank",
+        }
+        if curr_code == "Helper":
+            helper_candidates.append(rec)
+        else:
+            route_pool_candidates.append(rec)
 
-    if not candidates:
+    if not route_pool_candidates and not helper_candidates:
         return pd.DataFrame()
-
-    cand_df = pd.DataFrame(candidates)
-    cand_df = cand_df.sort_values(
-        by=["_is_locked", "_needs_min", "Effective Score", "Other Shifts", "Driver Name"],
-        ascending=[False, False, False, True, True],
-    ).reset_index(drop=True)
-
-    cand_df["Rank"] = cand_df.index + 1
-
-    # Expand exact per-wave route slots in order
-    wave_slot_assignments = []
-    for ws in wave_specs:
-        for _ in range(ws["routes"]):
-            wave_slot_assignments.append((ws["wave_time"], ws["show_time"]))
 
     first_wave_time = wave_specs[0]["wave_time"]
     first_wave_show = wave_specs[0]["show_time"]
 
-    new_statuses = []
-    assigned_waves = []
-    assigned_shows = []
+    # 1. Rank Driver/Sweeper/On-Call pool
+    if route_pool_candidates:
+        cand_df = pd.DataFrame(route_pool_candidates)
+        cand_df = cand_df.sort_values(
+            by=["_is_locked", "_needs_min", "Effective Score", "Other Shifts", "Driver Name"],
+            ascending=[False, False, False, True, True],
+        ).reset_index(drop=True)
 
-    for idx in range(len(cand_df)):
-        if idx < confirmed_routes:
-            new_statuses.append("Driver")
-            if idx < len(wave_slot_assignments):
-                w_val, s_val = wave_slot_assignments[idx]
+        wave_slot_assignments = []
+        for ws in wave_specs:
+            for _ in range(ws["routes"]):
+                wave_slot_assignments.append((ws["wave_time"], ws["show_time"]))
+
+        new_statuses = []
+        assigned_waves = []
+        assigned_shows = []
+
+        for idx in range(len(cand_df)):
+            if idx < confirmed_routes:
+                new_statuses.append("Driver")
+                if idx < len(wave_slot_assignments):
+                    w_val, s_val = wave_slot_assignments[idx]
+                else:
+                    w_val, s_val = first_wave_time, first_wave_show
+                assigned_waves.append(w_val)
+                assigned_shows.append(s_val)
+            elif idx < confirmed_routes + sweeper_cap:
+                new_statuses.append("Sweeper")
+                assigned_waves.append(first_wave_time)
+                assigned_shows.append(first_wave_show)
+            elif idx < confirmed_routes + sweeper_cap + oncall_cap:
+                new_statuses.append("On-Call")
+                assigned_waves.append("")
+                assigned_shows.append("")
             else:
-                w_val, s_val = first_wave_time, first_wave_show
-            assigned_waves.append(w_val)
-            assigned_shows.append(s_val)
-        elif idx < confirmed_routes + sweeper_cap:
-            new_statuses.append("Sweeper")
-            # Sweepers always share the exact same showtime as Wave 1
-            assigned_waves.append(first_wave_time)
-            assigned_shows.append(first_wave_show)
-        elif idx < confirmed_routes + sweeper_cap + oncall_cap:
-            new_statuses.append("On-Call")
-            assigned_waves.append("")
-            assigned_shows.append("")
-        else:
-            new_statuses.append("Off")
-            assigned_waves.append("")
-            assigned_shows.append("")
+                new_statuses.append("Off")
+                assigned_waves.append("")
+                assigned_shows.append("")
 
-    cand_df["Proposed Shift"] = new_statuses
-    cand_df["Wave Time"] = assigned_waves
-    cand_df["Show Time"] = assigned_shows
+        cand_df["Proposed Shift"] = new_statuses
+        cand_df["Wave Time"] = assigned_waves
+        cand_df["Show Time"] = assigned_shows
+    else:
+        cand_df = pd.DataFrame()
 
-    return cand_df[
+    # 2. Preserve Scheduled Helpers (defaulting to Wave 1 Show Time)
+    if helper_candidates:
+        hlp_df = pd.DataFrame(helper_candidates).sort_values(by=["Driver Name"]).reset_index(drop=True)
+        hlp_df["Proposed Shift"] = "Helper"
+        hlp_df["Wave Time"] = first_wave_time
+        hlp_df["Show Time"] = first_wave_show
+        combined_df = pd.concat([cand_df, hlp_df], ignore_index=True)
+    else:
+        combined_df = cand_df
+
+    combined_df["Rank"] = combined_df.index + 1
+
+    return combined_df[
         [
             "Rank",
             "Driver Name",
@@ -365,9 +384,10 @@ def _compute_1730_roster_plan(
 def _build_1730_discord_notice(
     plan_df: pd.DataFrame, target_day_label: str, wave_specs: list, wave_to_show: dict
 ) -> str:
-    """Formats the 17:30 Confirmed Routes (grouped by Wave & Show Time), Sweepers, and On-Call notice."""
+    """Formats the 17:30 Confirmed Routes (grouped by Wave & Show Time), Sweepers, Helpers, and On-Call notice."""
     drivers_df = plan_df[plan_df["Proposed Shift"] == "Driver"].copy()
     sweepers_df = plan_df[plan_df["Proposed Shift"] == "Sweeper"].copy()
+    helpers_df = plan_df[plan_df["Proposed Shift"] == "Helper"].copy()
     oncalls = sorted(
         plan_df[plan_df["Proposed Shift"] == "On-Call"]["Driver Name"].tolist(),
         key=lambda n: n.split()[0].upper() if n else "",
@@ -380,9 +400,14 @@ def _build_1730_discord_notice(
     first_wave_time = wave_specs[0]["wave_time"] if wave_specs else ""
     first_wave_show = wave_specs[0]["show_time"] if wave_specs else ""
 
+    summary_parts = [f"Routes: {len(drivers_df)}", f"Sweepers: {len(sweepers_df)}"]
+    if not helpers_df.empty:
+        summary_parts.append(f"Helpers: {len(helpers_df)}")
+    summary_parts.append(f"On-Call: {len(oncalls)}")
+
     lines = [
         f"📋 **FINALIZED ROSTER & SHOW TIMES — {target_day_label.upper()}**",
-        f"*(Routes: {len(drivers_df)} | Sweepers: {len(sweepers_df)} | On-Call: {len(oncalls)})*",
+        f"*({' | '.join(summary_parts)})*",
         "",
         f"🚐 **CONFIRMED ROUTE DRIVERS ({len(drivers_df)}):**",
     ]
@@ -433,6 +458,18 @@ def _build_1730_discord_notice(
             lines.append(f"• {r['Driver Name']} — Show: **{s_val}**")
     else:
         lines.append("• None")
+
+    if not helpers_df.empty:
+        lines.append("")
+        lines.append(f"🤝 **ROSTERED HELPERS ({len(helpers_df)}):**")
+        helpers_df["_first_name"] = (
+            helpers_df["Driver Name"].astype(str).str.strip().str.split().str[0].str.upper()
+        )
+        helpers_df = helpers_df.sort_values(by="_first_name")
+        for _, r in helpers_df.iterrows():
+            s_val = str(r.get("Show Time", first_wave_show)).strip()
+            w_val = str(r.get("Wave Time", first_wave_time)).strip()
+            lines.append(f"• {r['Driver Name']} — Show: **{s_val}** (Wave {w_val})")
 
     lines.append("")
     lines.append(f"📲 **ON-CALL STANDBY ({len(oncalls)}) — Keep Phone Available 07:30–09:00 AM:**")
@@ -735,12 +772,18 @@ def render_scheduler_tab():
                 )
 
                 if not plan_df.empty:
-                    m1, m2, m3, m4, m5 = st.columns(5)
+                    m1, m2, m3, m4, m5, m6 = st.columns(6)
                     m1.metric("Scheduled Pool", len(plan_df))
-                    m2.metric("Confirmed Drivers", int((plan_df["Proposed Shift"] == "Driver").sum()))
+                    m2.metric("Drivers", int((plan_df["Proposed Shift"] == "Driver").sum()))
                     m3.metric("Sweepers (+10%)", int((plan_df["Proposed Shift"] == "Sweeper").sum()))
-                    m4.metric("On-Call Cap (+10%)", int((plan_df["Proposed Shift"] == "On-Call").sum()))
-                    m5.metric("Released / Off", int((plan_df["Proposed Shift"] == "Off").sum()))
+                    m4.metric("Helpers", int((plan_df["Proposed Shift"] == "Helper").sum()))
+                    m5.metric("On-Call Cap (+10%)", int((plan_df["Proposed Shift"] == "On-Call").sum()))
+                    m6.metric("Released / Off", int((plan_df["Proposed Shift"] == "Off").sum()))
+
+                    # Hash wave_specs so changing wave times or counts refreshes the plan_editor state
+                    wave_cfg_hash = hashlib.md5(
+                        str([(w["wave_time"], w["routes"]) for w in wave_specs]).encode("utf-8")
+                    ).hexdigest()[:8]
 
                     edited_plan = st.data_editor(
                         plan_df,
@@ -750,7 +793,7 @@ def render_scheduler_tab():
                             "Current Status": st.column_config.TextColumn("Was", disabled=True, width="small"),
                             "Proposed Shift": st.column_config.SelectboxColumn(
                                 "17:30 Assignment",
-                                options=["Driver", "Sweeper", "On-Call", "Off"],
+                                options=["Driver", "Sweeper", "Helper", "On-Call", "Off"],
                                 width="small",
                             ),
                             "Wave Time": st.column_config.SelectboxColumn(
@@ -771,10 +814,10 @@ def render_scheduler_tab():
                         },
                         use_container_width=True,
                         hide_index=True,
-                        key=f"plan_editor_{week_key}_{target_dh}",
+                        key=f"plan_editor_{week_key}_{target_dh}_{soft_routes}_{wave_cfg_hash}",
                     )
 
-                    # Sync Show Time: Sweepers always get Wave 1 showtime; Drivers get Wave - 30 min
+                    # Sync Show Time: Sweepers always get Wave 1 showtime; Drivers/Helpers get Wave - 30 min
                     synced_plan = edited_plan.copy()
                     for idx_p, r_p in synced_plan.iterrows():
                         sh_code = str(r_p.get("Proposed Shift", "")).strip()
@@ -782,7 +825,7 @@ def render_scheduler_tab():
                         if sh_code == "Sweeper":
                             synced_plan.at[idx_p, "Wave Time"] = first_wave_time
                             synced_plan.at[idx_p, "Show Time"] = first_wave_show
-                        elif sh_code == "Driver":
+                        elif sh_code in ["Driver", "Helper"]:
                             if not w_val or w_val not in wave_to_show:
                                 w_val = first_wave_time
                                 synced_plan.at[idx_p, "Wave Time"] = w_val
@@ -826,13 +869,18 @@ def render_scheduler_tab():
                     discord_1730_msg = _build_1730_discord_notice(
                         synced_plan, target_dh, wave_specs, wave_to_show
                     )
+                    msg_hash = hashlib.md5(discord_1730_msg.encode("utf-8")).hexdigest()[:10]
+
                     with b_discord:
                         if st.button(
                             "🚀 Post 17:30 Roster & Show Times to Discord",
                             use_container_width=True,
                             key=f"post_1730_discord_{week_key}",
                         ):
-                            ok, msg = send_discord_webhook(DISCORD_WEBHOOK_URL, discord_1730_msg)
+                            final_msg_to_post = st.session_state.get(
+                                f"txt_1730_{week_key}_{msg_hash}", discord_1730_msg
+                            )
+                            ok, msg = send_discord_webhook(DISCORD_WEBHOOK_URL, final_msg_to_post)
                             if ok:
                                 st.toast("Posted 17:30 roster & show times to Discord!", icon="📣")
                             else:
@@ -843,11 +891,11 @@ def render_scheduler_tab():
                             "17:30 Roster Message",
                             value=discord_1730_msg,
                             height=260,
-                            key=f"txt_1730_{week_key}",
+                            key=f"txt_1730_{week_key}_{msg_hash}",
                         )
                 else:
                     st.warning(
-                        f"No drivers are currently scheduled as Driver, Sweeper, or On-Call on {target_dh}."
+                        f"No drivers are currently scheduled as Driver, Sweeper, Helper, or On-Call on {target_dh}."
                     )
 
         # KPI Summary Bar
