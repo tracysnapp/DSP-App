@@ -1,4 +1,5 @@
 import datetime
+import math
 import pandas as pd
 import streamlit as st
 from engine import (
@@ -27,6 +28,15 @@ SHIFT_OPTIONS = ["", "Driver", "Sweeper", "Helper", "OPS-AM", "OPS-PM", "On-Call
 DAY_PREFIXES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 DEFAULT_EXPECTED_ROUTES = 40
 WORK_CODES = ["Driver", "Sweeper", "Helper", "OPS-AM", "OPS-PM"]
+
+# 5-minute wave time options from 7:00 AM to 2:55 PM
+WAVE_TIME_OPTIONS = [
+    (datetime.datetime(2026, 1, 1, 7, 0) + datetime.timedelta(minutes=5 * i))
+    .strftime("%I:%M %p")
+    .lstrip("0")
+    for i in range(96)
+]
+WAVE_ROUTE_COUNT_OPTIONS = list(range(1, 16))
 
 
 def _get_amazon_week_details(ref_date: datetime.date = None):
@@ -69,17 +79,27 @@ def get_current_amazon_week_info(ref_date: datetime.date = None):
 
 
 def _build_default_wave_table(total_routes: int) -> pd.DataFrame:
-    """Creates a default 3-wave breakdown summing to `total_routes`."""
-    r1 = int(round(total_routes * 0.40))
-    r2 = int(round(total_routes * 0.35))
-    r3 = max(0, int(total_routes) - r1 - r2)
-    return pd.DataFrame(
-        [
-            {"Wave": "Wave 1", "Wave Time": "09:20 AM", "Routes": r1},
-            {"Wave": "Wave 2", "Wave Time": "09:40 AM", "Routes": r2},
-            {"Wave": "Wave 3", "Wave Time": "10:00 AM", "Routes": r3},
-        ]
-    )
+    """Creates a default wave breakdown summing to `total_routes` with 1-15 drivers per wave."""
+    total_routes = max(1, int(total_routes))
+    num_waves = max(3, int(math.ceil(total_routes / 15.0)))
+    base_time = datetime.datetime(2026, 1, 1, 9, 20)
+
+    base_per_wave = total_routes // num_waves
+    remainder = total_routes % num_waves
+
+    rows = []
+    for i in range(num_waves):
+        cnt = base_per_wave + (1 if i < remainder else 0)
+        cnt = min(15, max(1, cnt))
+        w_time = (base_time + datetime.timedelta(minutes=20 * i)).strftime("%I:%M %p").lstrip("0")
+        rows.append(
+            {
+                "Wave": f"Wave {i + 1}",
+                "Wave Time": w_time if w_time in WAVE_TIME_OPTIONS else "9:20 AM",
+                "Routes": cnt,
+            }
+        )
+    return pd.DataFrame(rows)
 
 
 def _parse_wave_config_df(wave_cfg_df: pd.DataFrame):
@@ -97,10 +117,10 @@ def _parse_wave_config_df(wave_cfg_df: pd.DataFrame):
         for idx, row in wave_cfg_df.iterrows():
             raw_time = str(row.get("Wave Time", "")).strip()
             try:
-                rt_cnt = int(float(row.get("Routes", 0)))
+                rt_cnt = int(float(row.get("Routes", 1)))
             except Exception:
-                rt_cnt = 0
-            rt_cnt = max(0, rt_cnt)
+                rt_cnt = 1
+            rt_cnt = min(15, max(1, rt_cnt))
 
             if not raw_time or raw_time.lower() in ["nan", "none"]:
                 continue
@@ -134,7 +154,7 @@ def _parse_wave_config_df(wave_cfg_df: pd.DataFrame):
                 "wave_label": "Wave 1",
                 "wave_time": "9:20 AM",
                 "show_time": "8:50 AM",
-                "routes": 0,
+                "routes": 1,
             }
         ]
         wave_to_show = {"9:20 AM": "8:50 AM"}
@@ -267,7 +287,7 @@ def _compute_1730_roster_plan(
 
     cand_df["Rank"] = cand_df.index + 1
 
-    # Expand exact per-wave route slots in order (e.g., 15 slots of Wave 1, 14 of Wave 2, 9 of Wave 3)
+    # Expand exact per-wave route slots in order (e.g., 14 slots of Wave 1, 13 of Wave 2, 13 of Wave 3)
     wave_slot_assignments = []
     for ws in wave_specs:
         for _ in range(ws["routes"]):
@@ -379,7 +399,11 @@ def _build_1730_discord_notice(
         lines.append("• None")
 
     lines.append("")
-    swp_header_show = f" — Show Time: `{first_wave_show}` (Wave 1: {first_wave_time})" if first_wave_show else ""
+    swp_header_show = (
+        f" — Show Time: `{first_wave_show}` (Wave 1: {first_wave_time})"
+        if first_wave_show
+        else ""
+    )
     lines.append(f"🧹 **ROSTERED SWEEPERS ({len(sweepers_df)}){swp_header_show}:**")
     if not sweepers_df.empty:
         sweepers_df["_first_name"] = (
@@ -574,7 +598,7 @@ def render_scheduler_tab():
                 expanded=False,
             ):
                 st.caption(
-                    "Enter tomorrow's Amazon wave times and exact driver/route count per wave."
+                    "Select tomorrow's Amazon wave times (5-min increments) and driver counts per wave (1–15)."
                     " Show Times automatically calculate 30 minutes prior to each wave, all"
                     " Sweepers (+10%) receive Wave 1's show time, and On-Call is capped at +10%."
                 )
@@ -617,16 +641,18 @@ def render_scheduler_tab():
                         num_rows="dynamic",
                         column_config={
                             "Wave": st.column_config.TextColumn("Wave Label", width="small"),
-                            "Wave Time": st.column_config.TextColumn(
+                            "Wave Time": st.column_config.SelectboxColumn(
                                 "Amazon Wave Time",
-                                help="e.g. 09:20 AM",
+                                options=WAVE_TIME_OPTIONS,
+                                default="9:20 AM",
+                                required=True,
                                 width="medium",
                             ),
-                            "Routes": st.column_config.NumberColumn(
+                            "Routes": st.column_config.SelectboxColumn(
                                 "Drivers / Routes",
-                                min_value=0,
-                                max_value=150,
-                                step=1,
+                                options=WAVE_ROUTE_COUNT_OPTIONS,
+                                default=10,
+                                required=True,
                                 width="small",
                             ),
                         },
