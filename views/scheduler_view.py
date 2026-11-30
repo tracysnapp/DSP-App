@@ -68,6 +68,39 @@ def get_current_amazon_week_info(ref_date: datetime.date = None):
     return amazon_year, week_num
 
 
+def _parse_wave_times_and_showtimes(wave_input_str: str):
+    """
+    Parses comma-separated Amazon wave times (e.g. '09:20 AM, 09:40 AM, 10:00 AM')
+    and returns:
+      - wave_list: list of normalized wave time strings ['9:20 AM', '9:40 AM', ...]
+      - wave_to_show: dict mapping wave_str -> show_time_str (30 minutes prior)
+    """
+    raw_items = [w.strip() for w in str(wave_input_str).split(",") if w.strip()]
+    wave_list = []
+    wave_to_show = {}
+
+    for item in raw_items:
+        dt = pd.to_datetime(item, format="mixed", errors="coerce")
+        if pd.isna(dt):
+            dt = pd.to_datetime(
+                f"{datetime.date.today().strftime('%Y-%m-%d')} {item}",
+                errors="coerce",
+            )
+        if pd.notna(dt):
+            w_str = dt.strftime("%I:%M %p").lstrip("0")
+            s_dt = dt - pd.Timedelta(minutes=30)
+            s_str = s_dt.strftime("%I:%M %p").lstrip("0")
+            if w_str not in wave_to_show:
+                wave_list.append(w_str)
+                wave_to_show[w_str] = s_str
+
+    if not wave_list:
+        wave_list = ["9:30 AM"]
+        wave_to_show = {"9:30 AM": "9:00 AM"}
+
+    return wave_list, wave_to_show
+
+
 def _get_30day_attendance_penalties(att_df: pd.DataFrame) -> dict:
     """Returns {driver_name_lower: penalty_points} over the trailing 30 days."""
     penalties = {}
@@ -107,11 +140,13 @@ def _compute_1730_roster_plan(
     drivers_df: pd.DataFrame,
     standing_rules: dict,
     att_penalties: dict,
+    wave_list: list,
+    wave_to_show: dict,
 ) -> pd.DataFrame:
     """
-    Ranks scheduled Driver/Sweeper pool for `target_day_header` and assigns:
-      - Ranks 1..confirmed_routes           -> Driver
-      - Next round(routes * 0.10)           -> Sweeper
+    Ranks scheduled Driver/Sweeper/On-Call pool for `target_day_header` and assigns:
+      - Ranks 1..confirmed_routes           -> Driver (distributed across waves; Show Time = Wave - 30 min)
+      - Next round(routes * 0.10)           -> Sweeper (defaults to Wave 1 / Show Time = Wave 1 - 30 min)
       - Next round(routes * 0.10)           -> On-Call
       - Remaining scheduled pool            -> Off
     """
@@ -146,7 +181,6 @@ def _compute_1730_roster_plan(
             and rule.get("shift", "") in ["Driver", "Sweeper"]
         )
 
-        # Count work shifts on OTHER days of the week to protect 2-shift minimum
         other_shifts = sum(
             1
             for dh in day_headers
@@ -192,24 +226,48 @@ def _compute_1730_roster_plan(
 
     cand_df["Rank"] = cand_df.index + 1
 
+    num_waves = max(1, len(wave_list))
+    first_wave = wave_list[0]
+    first_show = wave_to_show.get(first_wave, "")
+
     new_statuses = []
+    assigned_waves = []
+    assigned_shows = []
+
     for idx in range(len(cand_df)):
         if idx < confirmed_routes:
             new_statuses.append("Driver")
+            # Distribute confirmed route drivers evenly across configured waves in rank order
+            wave_idx = min(num_waves - 1, (idx * num_waves) // max(1, confirmed_routes))
+            w_val = wave_list[wave_idx]
+            assigned_waves.append(w_val)
+            assigned_shows.append(wave_to_show.get(w_val, ""))
         elif idx < confirmed_routes + sweeper_cap:
             new_statuses.append("Sweeper")
+            # Sweepers report at Wave 1 show time (30 min before Wave 1) for immediate hot-swaps
+            assigned_waves.append(first_wave)
+            assigned_shows.append(first_show)
         elif idx < confirmed_routes + sweeper_cap + oncall_cap:
             new_statuses.append("On-Call")
+            assigned_waves.append("")
+            assigned_shows.append("")
         else:
             new_statuses.append("Off")
+            assigned_waves.append("")
+            assigned_shows.append("")
 
     cand_df["Proposed Shift"] = new_statuses
+    cand_df["Wave Time"] = assigned_waves
+    cand_df["Show Time"] = assigned_shows
+
     return cand_df[
         [
             "Rank",
             "Driver Name",
             "Current Status",
             "Proposed Shift",
+            "Wave Time",
+            "Show Time",
             "Other Shifts",
             "Base Score",
             "30d Att Penalty",
@@ -219,16 +277,12 @@ def _compute_1730_roster_plan(
     ]
 
 
-def _build_1730_discord_notice(plan_df: pd.DataFrame, target_day_label: str) -> str:
-    """Formats the 17:30 Confirmed Routes, Sweepers, and On-Call roster notice for Discord."""
-    drivers = sorted(
-        plan_df[plan_df["Proposed Shift"] == "Driver"]["Driver Name"].tolist(),
-        key=lambda n: n.split()[0].upper() if n else "",
-    )
-    sweepers = sorted(
-        plan_df[plan_df["Proposed Shift"] == "Sweeper"]["Driver Name"].tolist(),
-        key=lambda n: n.split()[0].upper() if n else "",
-    )
+def _build_1730_discord_notice(
+    plan_df: pd.DataFrame, target_day_label: str, wave_to_show: dict
+) -> str:
+    """Formats the 17:30 Confirmed Routes (with Show Times), Sweepers, and On-Call notice for Discord."""
+    drivers_df = plan_df[plan_df["Proposed Shift"] == "Driver"].copy()
+    sweepers_df = plan_df[plan_df["Proposed Shift"] == "Sweeper"].copy()
     oncalls = sorted(
         plan_df[plan_df["Proposed Shift"] == "On-Call"]["Driver Name"].tolist(),
         key=lambda n: n.split()[0].upper() if n else "",
@@ -239,16 +293,54 @@ def _build_1730_discord_notice(plan_df: pd.DataFrame, target_day_label: str) -> 
     )
 
     lines = [
-        f"📋 **FINALIZED ROSTER — {target_day_label.upper()}**",
-        f"*(Routes: {len(drivers)} | Sweepers: {len(sweepers)} | On-Call: {len(oncalls)})*",
+        f"📋 **FINALIZED ROSTER & SHOW TIMES — {target_day_label.upper()}**",
+        f"*(Routes: {len(drivers_df)} | Sweepers: {len(sweepers_df)} | On-Call: {len(oncalls)})*",
         "",
-        f"🚐 **CONFIRMED ROUTE DRIVERS ({len(drivers)}):**",
+        f"🚐 **CONFIRMED ROUTE DRIVERS ({len(drivers_df)}):**",
     ]
-    lines.extend([f"• {d}" for d in drivers] if drivers else ["• None"])
+
+    if not drivers_df.empty:
+        # Group confirmed drivers by Wave Time so each wave shows its exact -30 min Show Time
+        drivers_df["_first_name"] = (
+            drivers_df["Driver Name"].astype(str).str.strip().str.split().str[0].str.upper()
+        )
+        wave_groups = list(wave_to_show.keys())
+        seen_waves = set()
+
+        for w_time in wave_groups:
+            sub = drivers_df[drivers_df["Wave Time"] == w_time].sort_values(by="_first_name")
+            if not sub.empty:
+                seen_waves.add(w_time)
+                s_time = wave_to_show.get(w_time, "")
+                lines.append(f"**Wave {w_time} → Show Time: `{s_time}` ({len(sub)} drivers)**")
+                for _, r in sub.iterrows():
+                    lines.append(f"• {r['Driver Name']} — Show: **{s_time}**")
+                lines.append("")
+
+        # Catch any custom wave entries not in the preset list
+        leftover = drivers_df[~drivers_df["Wave Time"].isin(seen_waves)].sort_values(by="_first_name")
+        for _, r in leftover.iterrows():
+            w_val = str(r.get("Wave Time", "")).strip()
+            s_val = str(r.get("Show Time", "")).strip()
+            tag = f"Show: **{s_val}** (Wave {w_val})" if s_val else "Show: Normal Wave"
+            lines.append(f"• {r['Driver Name']} — {tag}")
+    else:
+        lines.append("• None")
 
     lines.append("")
-    lines.append(f"🧹 **ROSTERED SWEEPERS ({len(sweepers)}) — Report at Normal Wave Time:**")
-    lines.extend([f"• {s}" for s in sweepers] if sweepers else ["• None"])
+    lines.append(f"🧹 **ROSTERED SWEEPERS ({len(sweepers_df)}):**")
+    if not sweepers_df.empty:
+        sweepers_df["_first_name"] = (
+            sweepers_df["Driver Name"].astype(str).str.strip().str.split().str[0].str.upper()
+        )
+        sweepers_df = sweepers_df.sort_values(by="_first_name")
+        for _, r in sweepers_df.iterrows():
+            s_val = str(r.get("Show Time", "")).strip()
+            w_val = str(r.get("Wave Time", "")).strip()
+            tag = f"Show: **{s_val}** (Wave {w_val})" if s_val else "Show: Wave 1"
+            lines.append(f"• {r['Driver Name']} — {tag}")
+    else:
+        lines.append("• None")
 
     lines.append("")
     lines.append(f"📲 **ON-CALL STANDBY ({len(oncalls)}) — Keep Phone Available 07:30–09:00 AM:**")
@@ -424,17 +516,17 @@ def render_scheduler_tab():
             )
 
         # ---------------------------------------------------------
-        # 17:30 SOFT-FINALIZED ROUTE REDUCTION & SWEEPER ROSTER TOOL
+        # 17:30 SOFT-FINALIZED ROUTE REDUCTION, WAVE SHOWTIMES & SWEEPER ROSTER TOOL
         # ---------------------------------------------------------
         if not week_sched_df.empty:
             with st.expander(
-                "🌆 17:30 Soft-Finalized Route Reduction & Sweeper Roster Tool",
+                "🌆 17:30 Soft-Finalized Route Reduction, Wave Show Times & Sweeper Roster",
                 expanded=False,
             ):
                 st.caption(
-                    "Enter Amazon's 17:30 soft-finalized route count for tomorrow. Automatically"
-                    " keeps confirmed route drivers, adds +10% Sweepers (rounded to nearest),"
-                    " caps On-Call standby at +10% (rounded to nearest), and moves overflow to Off."
+                    "Enter Amazon's 17:30 soft-finalized route count and wave times for tomorrow."
+                    " Show Times automatically calculate 30 minutes prior to each Amazon wave time,"
+                    " Sweepers (+10%) default to Wave 1 show time, and On-Call standby is capped at +10%."
                 )
                 tomorrow_dt = datetime.date.today() + datetime.timedelta(days=1)
                 default_day_idx = 0
@@ -443,7 +535,7 @@ def render_scheduler_tab():
                         default_day_idx = idx_d
                         break
 
-                rc1, rc2, rc3 = st.columns([1.3, 1.2, 1.5])
+                rc1, rc2, rc3 = st.columns([1.2, 1.1, 1.7])
                 with rc1:
                     target_dh = st.selectbox(
                         "Target Operating Day",
@@ -463,17 +555,27 @@ def render_scheduler_tab():
                         step=1,
                         key=f"soft_routes_{week_key}",
                     )
+                with rc3:
+                    wave_times_input = st.text_input(
+                        "Amazon Wave Times (comma-separated)",
+                        value="09:20 AM, 09:40 AM, 10:00 AM",
+                        help="Show Times are automatically calculated 30 minutes prior to each wave time.",
+                        key=f"wave_times_{week_key}",
+                    )
 
+                wave_list, wave_to_show = _parse_wave_times_and_showtimes(wave_times_input)
                 sweeper_target = int(round(soft_routes * 0.10))
                 oncall_target = int(round(soft_routes * 0.10))
                 total_active_needed = soft_routes + sweeper_target
 
-                with rc3:
-                    st.info(
-                        f"**Allocation Breakdown:**\n"
-                        f"• Routes: **{soft_routes}** | Sweepers (+10%): **{sweeper_target}**\n"
-                        f"• Total Active Roster: **{total_active_needed}** | On-Call Cap (+10%): **{oncall_target}**"
-                    )
+                wave_summary_str = " | ".join(
+                    [f"Wave {w} → **Show {s}**" for w, s in wave_to_show.items()]
+                )
+                st.info(
+                    f"**Allocation:** Routes: **{soft_routes}** | Sweepers (+10%): **{sweeper_target}**"
+                    f" (Total Active: **{total_active_needed}**) | On-Call Cap (+10%): **{oncall_target}**\n\n"
+                    f"**Wave & Show Times (-30 min):** {wave_summary_str}"
+                )
 
                 plan_df = _compute_1730_roster_plan(
                     week_sched_df=week_sched_df,
@@ -483,6 +585,8 @@ def render_scheduler_tab():
                     drivers_df=drivers_df,
                     standing_rules=standing_rules,
                     att_penalties=att_penalties,
+                    wave_list=wave_list,
+                    wave_to_show=wave_to_show,
                 )
 
                 if not plan_df.empty:
@@ -504,6 +608,16 @@ def render_scheduler_tab():
                                 options=["Driver", "Sweeper", "On-Call", "Off"],
                                 width="small",
                             ),
+                            "Wave Time": st.column_config.SelectboxColumn(
+                                "Wave Time",
+                                options=[""] + wave_list,
+                                width="small",
+                            ),
+                            "Show Time": st.column_config.TextColumn(
+                                "Show Time (-30m)",
+                                disabled=True,
+                                width="small",
+                            ),
                             "Other Shifts": st.column_config.NumberColumn("Other Days", disabled=True, width="small"),
                             "Base Score": st.column_config.NumberColumn("Score", disabled=True, width="small"),
                             "30d Att Penalty": st.column_config.NumberColumn("Att Pen", disabled=True, width="small"),
@@ -514,6 +628,20 @@ def render_scheduler_tab():
                         hide_index=True,
                         key=f"plan_editor_{week_key}_{target_dh}",
                     )
+
+                    # Re-sync Show Time whenever Proposed Shift or Wave Time is edited in the table
+                    synced_plan = edited_plan.copy()
+                    for idx_p, r_p in synced_plan.iterrows():
+                        sh_code = str(r_p.get("Proposed Shift", "")).strip()
+                        w_val = str(r_p.get("Wave Time", "")).strip()
+                        if sh_code in ["Driver", "Sweeper"]:
+                            if not w_val or w_val not in wave_to_show:
+                                w_val = wave_list[0]
+                                synced_plan.at[idx_p, "Wave Time"] = w_val
+                            synced_plan.at[idx_p, "Show Time"] = wave_to_show[w_val]
+                        else:
+                            synced_plan.at[idx_p, "Wave Time"] = ""
+                            synced_plan.at[idx_p, "Show Time"] = ""
 
                     b_apply, b_discord = st.columns(2)
                     with b_apply:
@@ -526,8 +654,8 @@ def render_scheduler_tab():
                             updated_sched = week_sched_df.copy()
                             assign_map = dict(
                                 zip(
-                                    edited_plan["Driver Name"].astype(str).str.strip().str.lower(),
-                                    edited_plan["Proposed Shift"].astype(str).str.strip(),
+                                    synced_plan["Driver Name"].astype(str).str.strip().str.lower(),
+                                    synced_plan["Proposed Shift"].astype(str).str.strip(),
                                 )
                             )
                             for r_i, r_row in updated_sched.iterrows():
@@ -547,16 +675,18 @@ def render_scheduler_tab():
                             st.toast(f"17:30 roster applied to {target_dh}!", icon="✅")
                             st.rerun()
 
-                    discord_1730_msg = _build_1730_discord_notice(edited_plan, target_dh)
+                    discord_1730_msg = _build_1730_discord_notice(
+                        synced_plan, target_dh, wave_to_show
+                    )
                     with b_discord:
                         if st.button(
-                            "🚀 Post 17:30 Roster Notice to Discord",
+                            "🚀 Post 17:30 Roster & Show Times to Discord",
                             use_container_width=True,
                             key=f"post_1730_discord_{week_key}",
                         ):
                             ok, msg = send_discord_webhook(DISCORD_WEBHOOK_URL, discord_1730_msg)
                             if ok:
-                                st.toast("Posted 17:30 roster notice to Discord!", icon="📣")
+                                st.toast("Posted 17:30 roster & show times to Discord!", icon="📣")
                             else:
                                 st.error(msg)
 
@@ -564,7 +694,7 @@ def render_scheduler_tab():
                         st.text_area(
                             "17:30 Roster Message",
                             value=discord_1730_msg,
-                            height=220,
+                            height=260,
                             key=f"txt_1730_{week_key}",
                         )
                 else:
