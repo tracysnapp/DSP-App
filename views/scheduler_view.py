@@ -3,6 +3,7 @@ import pandas as pd
 import streamlit as st
 from engine import (
     DISCORD_WEBHOOK_URL,
+    load_local_attendance_log,
     load_local_drivers,
     load_local_schedule,
     load_long_range_pto_storage,
@@ -22,9 +23,10 @@ from modules.schedule import (
     send_discord_webhook,
 )
 
-SHIFT_OPTIONS = ["", "Driver", "Helper", "OPS-AM", "OPS-PM", "On-Call", "Off", "Rqst Off"]
+SHIFT_OPTIONS = ["", "Driver", "Sweeper", "Helper", "OPS-AM", "OPS-PM", "On-Call", "Off", "Rqst Off"]
 DAY_PREFIXES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 DEFAULT_EXPECTED_ROUTES = 40
+WORK_CODES = ["Driver", "Sweeper", "Helper", "OPS-AM", "OPS-PM"]
 
 
 def _get_amazon_week_details(ref_date: datetime.date = None):
@@ -38,8 +40,6 @@ def _get_amazon_week_details(ref_date: datetime.date = None):
     week_start = ref_date - datetime.timedelta(days=days_since_sunday)
     week_end = week_start + datetime.timedelta(days=6)
 
-    # Amazon week year is determined by the Sunday start of the week
-    # (e.g., 2026 runs through Week 53 starting Sun Dec 27, 2026; 2027 Week 1 starts Sun Jan 3, 2027)
     amazon_year = week_start.year
     year_start = datetime.date(amazon_year, 1, 1)
     first_sun_offset = (6 - year_start.weekday()) % 7
@@ -68,6 +68,200 @@ def get_current_amazon_week_info(ref_date: datetime.date = None):
     return amazon_year, week_num
 
 
+def _get_30day_attendance_penalties(att_df: pd.DataFrame) -> dict:
+    """Returns {driver_name_lower: penalty_points} over the trailing 30 days."""
+    penalties = {}
+    if att_df is None or att_df.empty or "Driver Name" not in att_df.columns:
+        return penalties
+
+    cutoff = datetime.date.today() - datetime.timedelta(days=30)
+    for _, row in att_df.iterrows():
+        d_name = str(row.get("Driver Name", "")).strip().lower()
+        if not d_name:
+            continue
+        try:
+            dt = pd.to_datetime(row.get("Date")).date()
+            if dt < cutoff:
+                continue
+        except Exception:
+            pass
+
+        inf = str(row.get("Infraction Type", "")).upper()
+        pts = 0
+        if "NCNS" in inf or "NO-CALL" in inf:
+            pts = 15
+        elif "CALL-OUT" in inf or "CALL OUT" in inf:
+            pts = 6
+        elif "LATE" in inf:
+            pts = 2
+        penalties[d_name] = penalties.get(d_name, 0) + pts
+
+    return penalties
+
+
+def _compute_1730_roster_plan(
+    week_sched_df: pd.DataFrame,
+    target_day_header: str,
+    day_headers: list,
+    confirmed_routes: int,
+    drivers_df: pd.DataFrame,
+    standing_rules: dict,
+    att_penalties: dict,
+) -> pd.DataFrame:
+    """
+    Ranks scheduled Driver/Sweeper pool for `target_day_header` and assigns:
+      - Ranks 1..confirmed_routes           -> Driver
+      - Next round(routes * 0.10)           -> Sweeper
+      - Next round(routes * 0.10)           -> On-Call
+      - Remaining scheduled pool            -> Off
+    """
+    sweeper_cap = int(round(confirmed_routes * 0.10))
+    oncall_cap = int(round(confirmed_routes * 0.10))
+
+    score_map = {}
+    if drivers_df is not None and not drivers_df.empty and "Driver Name" in drivers_df.columns:
+        for _, r in drivers_df.iterrows():
+            nm = str(r.get("Driver Name", "")).strip().lower()
+            try:
+                sc = float(r.get("Overall Score", 100.0))
+            except Exception:
+                sc = 100.0
+            score_map[nm] = sc
+
+    day_prefix = target_day_header.split()[0]
+    candidates = []
+
+    for _, row in week_sched_df.iterrows():
+        name = str(row.get("Driver Name", "")).strip()
+        if not name:
+            continue
+        curr_code = str(row.get(target_day_header, "")).strip()
+        if curr_code not in ["Driver", "Sweeper", "On-Call"]:
+            continue
+
+        nm_lower = name.lower()
+        rule = standing_rules.get(nm_lower, {})
+        is_locked = (
+            day_prefix in rule.get("days", [])
+            and rule.get("shift", "") in ["Driver", "Sweeper"]
+        )
+
+        # Count work shifts on OTHER days of the week to protect 2-shift minimum
+        other_shifts = sum(
+            1
+            for dh in day_headers
+            if dh != target_day_header
+            and str(row.get(dh, "")).strip() in WORK_CODES
+        )
+        needs_min_shifts = 1 if other_shifts < 2 else 0
+
+        base_score = score_map.get(nm_lower, 100.0)
+        att_pen = att_penalties.get(nm_lower, 0)
+        effective_score = round(base_score - att_pen, 1)
+
+        reasons = []
+        if is_locked:
+            reasons.append("Locked Standing Rule")
+        if needs_min_shifts:
+            reasons.append(f"Protects 2-Day Min ({other_shifts} other shifts)")
+        if att_pen > 0:
+            reasons.append(f"-{att_pen}pt 30d Attendance")
+
+        candidates.append(
+            {
+                "Driver Name": name,
+                "Current Status": curr_code,
+                "Other Shifts": other_shifts,
+                "Base Score": base_score,
+                "30d Att Penalty": att_pen,
+                "Effective Score": effective_score,
+                "_is_locked": 1 if is_locked else 0,
+                "_needs_min": needs_min_shifts,
+                "Priority Reason": ", ".join(reasons) if reasons else "Performance Rank",
+            }
+        )
+
+    if not candidates:
+        return pd.DataFrame()
+
+    cand_df = pd.DataFrame(candidates)
+    cand_df = cand_df.sort_values(
+        by=["_is_locked", "_needs_min", "Effective Score", "Other Shifts", "Driver Name"],
+        ascending=[False, False, False, True, True],
+    ).reset_index(drop=True)
+
+    cand_df["Rank"] = cand_df.index + 1
+
+    new_statuses = []
+    for idx in range(len(cand_df)):
+        if idx < confirmed_routes:
+            new_statuses.append("Driver")
+        elif idx < confirmed_routes + sweeper_cap:
+            new_statuses.append("Sweeper")
+        elif idx < confirmed_routes + sweeper_cap + oncall_cap:
+            new_statuses.append("On-Call")
+        else:
+            new_statuses.append("Off")
+
+    cand_df["Proposed Shift"] = new_statuses
+    return cand_df[
+        [
+            "Rank",
+            "Driver Name",
+            "Current Status",
+            "Proposed Shift",
+            "Other Shifts",
+            "Base Score",
+            "30d Att Penalty",
+            "Effective Score",
+            "Priority Reason",
+        ]
+    ]
+
+
+def _build_1730_discord_notice(plan_df: pd.DataFrame, target_day_label: str) -> str:
+    """Formats the 17:30 Confirmed Routes, Sweepers, and On-Call roster notice for Discord."""
+    drivers = sorted(
+        plan_df[plan_df["Proposed Shift"] == "Driver"]["Driver Name"].tolist(),
+        key=lambda n: n.split()[0].upper() if n else "",
+    )
+    sweepers = sorted(
+        plan_df[plan_df["Proposed Shift"] == "Sweeper"]["Driver Name"].tolist(),
+        key=lambda n: n.split()[0].upper() if n else "",
+    )
+    oncalls = sorted(
+        plan_df[plan_df["Proposed Shift"] == "On-Call"]["Driver Name"].tolist(),
+        key=lambda n: n.split()[0].upper() if n else "",
+    )
+    offs = sorted(
+        plan_df[plan_df["Proposed Shift"] == "Off"]["Driver Name"].tolist(),
+        key=lambda n: n.split()[0].upper() if n else "",
+    )
+
+    lines = [
+        f"📋 **FINALIZED ROSTER — {target_day_label.upper()}**",
+        f"*(Routes: {len(drivers)} | Sweepers: {len(sweepers)} | On-Call: {len(oncalls)})*",
+        "",
+        f"🚐 **CONFIRMED ROUTE DRIVERS ({len(drivers)}):**",
+    ]
+    lines.extend([f"• {d}" for d in drivers] if drivers else ["• None"])
+
+    lines.append("")
+    lines.append(f"🧹 **ROSTERED SWEEPERS ({len(sweepers)}) — Report at Normal Wave Time:**")
+    lines.extend([f"• {s}" for s in sweepers] if sweepers else ["• None"])
+
+    lines.append("")
+    lines.append(f"📲 **ON-CALL STANDBY ({len(oncalls)}) — Keep Phone Available 07:30–09:00 AM:**")
+    lines.extend([f"• {o}" for o in oncalls] if oncalls else ["• None"])
+
+    if offs:
+        lines.append("")
+        lines.append(f"🏠 **RELEASED / OFF DUE TO ROUTE REDUCTION ({len(offs)}):**")
+        lines.extend([f"• {x}" for x in offs])
+
+    return "\n".join(lines)
+
+
 def render_scheduler_tab():
     st.subheader("📅 Weekly Shift Scheduler, Standing Rules & PTO")
 
@@ -89,6 +283,8 @@ def render_scheduler_tab():
     pto_df = load_long_range_pto_storage()
     standing_rules = load_standing_schedules_storage()
     weekly_targets = load_weekly_targets_storage()
+    att_df = load_local_attendance_log()
+    att_penalties = _get_30day_attendance_penalties(att_df)
 
     # ---------------------------------------------------------
     # 1. WEEKLY SHIFT BUILDER
@@ -227,10 +423,158 @@ def render_scheduler_tab():
                 week_sched_df, day_headers, standing_rules, overwrite_existing=False
             )
 
+        # ---------------------------------------------------------
+        # 17:30 SOFT-FINALIZED ROUTE REDUCTION & SWEEPER ROSTER TOOL
+        # ---------------------------------------------------------
+        if not week_sched_df.empty:
+            with st.expander(
+                "🌆 17:30 Soft-Finalized Route Reduction & Sweeper Roster Tool",
+                expanded=False,
+            ):
+                st.caption(
+                    "Enter Amazon's 17:30 soft-finalized route count for tomorrow. Automatically"
+                    " keeps confirmed route drivers, adds +10% Sweepers (rounded to nearest),"
+                    " caps On-Call standby at +10% (rounded to nearest), and moves overflow to Off."
+                )
+                tomorrow_dt = datetime.date.today() + datetime.timedelta(days=1)
+                default_day_idx = 0
+                for idx_d, d_obj in enumerate(day_dates):
+                    if d_obj == tomorrow_dt:
+                        default_day_idx = idx_d
+                        break
+
+                rc1, rc2, rc3 = st.columns([1.3, 1.2, 1.5])
+                with rc1:
+                    target_dh = st.selectbox(
+                        "Target Operating Day",
+                        options=day_headers,
+                        index=default_day_idx,
+                        key=f"cut_day_{week_key}",
+                    )
+                with rc2:
+                    default_rt_cnt = int(
+                        expected_routes_dict.get(target_dh, DEFAULT_EXPECTED_ROUTES)
+                    )
+                    soft_routes = st.number_input(
+                        "17:30 Soft-Finalized Routes",
+                        min_value=0,
+                        max_value=150,
+                        value=default_rt_cnt,
+                        step=1,
+                        key=f"soft_routes_{week_key}",
+                    )
+
+                sweeper_target = int(round(soft_routes * 0.10))
+                oncall_target = int(round(soft_routes * 0.10))
+                total_active_needed = soft_routes + sweeper_target
+
+                with rc3:
+                    st.info(
+                        f"**Allocation Breakdown:**\n"
+                        f"• Routes: **{soft_routes}** | Sweepers (+10%): **{sweeper_target}**\n"
+                        f"• Total Active Roster: **{total_active_needed}** | On-Call Cap (+10%): **{oncall_target}**"
+                    )
+
+                plan_df = _compute_1730_roster_plan(
+                    week_sched_df=week_sched_df,
+                    target_day_header=target_dh,
+                    day_headers=day_headers,
+                    confirmed_routes=int(soft_routes),
+                    drivers_df=drivers_df,
+                    standing_rules=standing_rules,
+                    att_penalties=att_penalties,
+                )
+
+                if not plan_df.empty:
+                    m1, m2, m3, m4, m5 = st.columns(5)
+                    m1.metric("Scheduled Pool", len(plan_df))
+                    m2.metric("Confirmed Drivers", int((plan_df["Proposed Shift"] == "Driver").sum()))
+                    m3.metric("Sweepers (+10%)", int((plan_df["Proposed Shift"] == "Sweeper").sum()))
+                    m4.metric("On-Call Cap (+10%)", int((plan_df["Proposed Shift"] == "On-Call").sum()))
+                    m5.metric("Released / Off", int((plan_df["Proposed Shift"] == "Off").sum()))
+
+                    edited_plan = st.data_editor(
+                        plan_df,
+                        column_config={
+                            "Rank": st.column_config.NumberColumn("Rank", disabled=True, width="small"),
+                            "Driver Name": st.column_config.TextColumn("Driver Name", disabled=True, width="medium"),
+                            "Current Status": st.column_config.TextColumn("Was", disabled=True, width="small"),
+                            "Proposed Shift": st.column_config.SelectboxColumn(
+                                "17:30 Assignment",
+                                options=["Driver", "Sweeper", "On-Call", "Off"],
+                                width="small",
+                            ),
+                            "Other Shifts": st.column_config.NumberColumn("Other Days", disabled=True, width="small"),
+                            "Base Score": st.column_config.NumberColumn("Score", disabled=True, width="small"),
+                            "30d Att Penalty": st.column_config.NumberColumn("Att Pen", disabled=True, width="small"),
+                            "Effective Score": st.column_config.NumberColumn("Net Rank", disabled=True, width="small"),
+                            "Priority Reason": st.column_config.TextColumn("Priority Basis", disabled=True, width="large"),
+                        },
+                        use_container_width=True,
+                        hide_index=True,
+                        key=f"plan_editor_{week_key}_{target_dh}",
+                    )
+
+                    b_apply, b_discord = st.columns(2)
+                    with b_apply:
+                        if st.button(
+                            f"✅ Apply 17:30 Roster Changes to {target_dh}",
+                            type="primary",
+                            use_container_width=True,
+                            key=f"apply_1730_{week_key}",
+                        ):
+                            updated_sched = week_sched_df.copy()
+                            assign_map = dict(
+                                zip(
+                                    edited_plan["Driver Name"].astype(str).str.strip().str.lower(),
+                                    edited_plan["Proposed Shift"].astype(str).str.strip(),
+                                )
+                            )
+                            for r_i, r_row in updated_sched.iterrows():
+                                nm_l = str(r_row["Driver Name"]).strip().lower()
+                                if nm_l in assign_map:
+                                    updated_sched.at[r_i, target_dh] = assign_map[nm_l]
+
+                            save_cols = ["Driver Name"] + day_headers
+                            save_weekly_schedule_to_storage(
+                                updated_sched[save_cols], year=yr, week_num=wk_num
+                            )
+                            log_dispatch_action(
+                                f"Applied 17:30 route reduction for {target_dh} ({week_key}):"
+                                f" {soft_routes} routes, {sweeper_target} sweepers, {oncall_target} on-call cap.",
+                                username=st.session_state.get("user_name"),
+                            )
+                            st.toast(f"17:30 roster applied to {target_dh}!", icon="✅")
+                            st.rerun()
+
+                    discord_1730_msg = _build_1730_discord_notice(edited_plan, target_dh)
+                    with b_discord:
+                        if st.button(
+                            "🚀 Post 17:30 Roster Notice to Discord",
+                            use_container_width=True,
+                            key=f"post_1730_discord_{week_key}",
+                        ):
+                            ok, msg = send_discord_webhook(DISCORD_WEBHOOK_URL, discord_1730_msg)
+                            if ok:
+                                st.toast("Posted 17:30 roster notice to Discord!", icon="📣")
+                            else:
+                                st.error(msg)
+
+                    with st.expander("📋 Preview / Copy 17:30 Discord Roster Text", expanded=False):
+                        st.text_area(
+                            "17:30 Roster Message",
+                            value=discord_1730_msg,
+                            height=220,
+                            key=f"txt_1730_{week_key}",
+                        )
+                else:
+                    st.warning(
+                        f"No drivers are currently scheduled as Driver, Sweeper, or On-Call on {target_dh}."
+                    )
+
         # KPI Summary Bar
-        work_codes = ["Driver", "Helper", "OPS-AM", "OPS-PM"]
         total_shifts = (
-            sum(week_sched_df[dh].isin(work_codes).sum() for dh in day_headers)
+            sum(week_sched_df[dh].isin(WORK_CODES).sum() for dh in day_headers)
             if not week_sched_df.empty
             else 0
         )
@@ -243,7 +587,7 @@ def render_scheduler_tab():
         ot_drivers = 0
         if not week_sched_df.empty:
             for _, r in week_sched_df.iterrows():
-                if sum(str(r.get(dh, "")).strip() in work_codes for dh in day_headers) > 4:
+                if sum(str(r.get(dh, "")).strip() in WORK_CODES for dh in day_headers) > 4:
                     ot_drivers += 1
 
         sk1, sk2, sk3, sk4 = st.columns(4)
@@ -261,6 +605,7 @@ def render_scheduler_tab():
                 day_series = week_sched_df[dh].fillna("").astype(str).str.strip()
                 req_cnt = int(expected_routes_dict.get(dh, DEFAULT_EXPECTED_ROUTES))
                 drv_cnt = int((day_series == "Driver").sum())
+                swp_cnt = int((day_series == "Sweeper").sum())
                 hlp_cnt = int((day_series == "Helper").sum())
                 ops_am_cnt = int((day_series == "OPS-AM").sum())
                 ops_pm_cnt = int((day_series == "OPS-PM").sum())
@@ -276,7 +621,7 @@ def render_scheduler_tab():
                         delta_color="normal" if delta_cnt >= 0 else "inverse",
                     )
                     st.caption(
-                        f"Hlp: **{hlp_cnt}** | AM: **{ops_am_cnt}** | PM: **{ops_pm_cnt}**"
+                        f"Swp: **{swp_cnt}** | OC: **{oncall_cnt}** | Hlp: **{hlp_cnt}**"
                     )
 
                 breakdown_rows.append(
@@ -284,10 +629,11 @@ def render_scheduler_tab():
                         "Day": dh,
                         "Drivers (Sched / Req)": f"{drv_cnt} / {req_cnt}",
                         "Driver Delta": f"{delta_cnt:+d}" if delta_cnt != 0 else "0",
+                        "Sweepers": swp_cnt,
+                        "On-Call": oncall_cnt,
                         "Helpers": hlp_cnt,
                         "OPS-AM": ops_am_cnt,
                         "OPS-PM": ops_pm_cnt,
-                        "On-Call": oncall_cnt,
                         "Off / PTO": off_cnt,
                     }
                 )
@@ -334,7 +680,7 @@ def render_scheduler_tab():
 
         if not week_sched_df.empty:
             week_sched_df["Total Shifts"] = week_sched_df.apply(
-                lambda r: sum(str(r.get(dh, "")).strip() in work_codes for dh in day_headers),
+                lambda r: sum(str(r.get(dh, "")).strip() in WORK_CODES for dh in day_headers),
                 axis=1,
             )
             week_sched_df["OT Alert"] = week_sched_df["Total Shifts"].apply(
@@ -357,7 +703,6 @@ def render_scheduler_tab():
                 key=f"sched_editor_{week_key}",
             )
 
-            # Build PDF from current edited grid and render Export to PDF download button
             pdf_filename = (
                 f"Week {wk_num:02d} Schedule "
                 f"{day_dates[0].strftime('%d')}-{day_dates[6].strftime('%d %b').upper()}.pdf"
@@ -486,7 +831,7 @@ def render_scheduler_tab():
                 )
                 rule_days = st.multiselect("Fixed Working Days", options=DAY_PREFIXES)
                 rule_shift = st.selectbox(
-                    "Assigned Shift Code", options=["Driver", "Helper", "OPS-AM", "OPS-PM", "On-Call"]
+                    "Assigned Shift Code", options=["Driver", "Sweeper", "Helper", "OPS-AM", "OPS-PM", "On-Call"]
                 )
                 lock_only = st.checkbox(
                     "Lock strictly to these fixed days (do not auto-schedule extra days)",
