@@ -716,6 +716,9 @@ def save_access_codes_storage(df: pd.DataFrame):
     st.session_state["access_df"] = clean_df
 
 
+# ---------------------------------------------------------
+# ATTENDANCE LOG MANAGERS
+# ---------------------------------------------------------
 @st.cache_data(ttl=10, show_spinner=False)
 def load_local_attendance_log():
     df = load_dataframe_auto(ATTENDANCE_LOG_PATH)
@@ -734,6 +737,46 @@ def load_local_attendance_log():
     )
 
 
+def save_driver_attendance(
+    driver_name,
+    infraction_type,
+    logged_by,
+    notes="",
+    incident_date=None,
+):
+    att_df = load_local_attendance_log()
+    if incident_date is None:
+        date_str = datetime.date.today().strftime("%Y-%m-%d")
+    elif isinstance(incident_date, (datetime.date, datetime.datetime, pd.Timestamp)):
+        date_str = pd.to_datetime(incident_date).strftime("%Y-%m-%d")
+    else:
+        date_str = str(incident_date).strip()
+
+    new_record = {
+        "Date": date_str,
+        "Driver Name": str(driver_name).strip(),
+        "Infraction Type": str(infraction_type).strip(),
+        "Logged By": str(logged_by).strip(),
+        "Notes": str(notes).strip(),
+    }
+    updated_df = pd.concat([att_df, pd.DataFrame([new_record])], ignore_index=True)
+    safe_save_dataframe(updated_df, ATTENDANCE_LOG_PATH, allow_empty=True)
+    load_local_attendance_log.clear()
+    return updated_df
+
+
+def delete_driver_attendance(row_idx):
+    att_df = load_local_attendance_log()
+    if att_df is not None and not att_df.empty and 0 <= row_idx < len(att_df):
+        att_df = att_df.drop(index=row_idx).reset_index(drop=True)
+        safe_save_dataframe(att_df, ATTENDANCE_LOG_PATH, allow_empty=True)
+        load_local_attendance_log.clear()
+    return att_df
+
+
+# ---------------------------------------------------------
+# INCIDENTS LOG MANAGERS
+# ---------------------------------------------------------
 @st.cache_data(ttl=10, show_spinner=False)
 def load_local_incidents_log():
     df = load_dataframe_auto(INCIDENTS_LOG_PATH)
