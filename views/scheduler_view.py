@@ -29,6 +29,7 @@ SHIFT_OPTIONS = ["", "Driver", "Sweeper", "Helper", "OPS-AM", "OPS-PM", "On-Call
 DAY_PREFIXES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 DEFAULT_EXPECTED_ROUTES = 40
 WORK_CODES = ["Driver", "Sweeper", "Helper", "OPS-AM", "OPS-PM"]
+WEBHOOK_STORAGE_KEY = "__discord_1730_webhook__"
 
 # 5-minute wave time options from 7:00 AM to 2:55 PM
 WAVE_TIME_OPTIONS = [
@@ -507,6 +508,13 @@ def render_scheduler_tab():
     att_df = load_local_attendance_log()
     att_penalties = _get_30day_attendance_penalties(att_df)
 
+    # Load persisted 17:30 Discord Webhook URL (falls back to engine DISCORD_WEBHOOK_URL)
+    saved_1730_webhook = str(
+        weekly_targets.get(WEBHOOK_STORAGE_KEY, DISCORD_WEBHOOK_URL) or ""
+    ).strip()
+    if "discord_1730_webhook_saved" not in st.session_state:
+        st.session_state["discord_1730_webhook_saved"] = saved_1730_webhook
+
     # ---------------------------------------------------------
     # 1. WEEKLY SHIFT BUILDER
     # ---------------------------------------------------------
@@ -833,6 +841,29 @@ def render_scheduler_tab():
                             synced_plan.at[idx_p, "Wave Time"] = ""
                             synced_plan.at[idx_p, "Show Time"] = ""
 
+                    # Persistent Discord Webhook input & save block
+                    wh_c1, wh_c2 = st.columns([3.5, 1])
+                    with wh_c1:
+                        wh_1730_input = st.text_input(
+                            "17:30 Roster Discord Webhook URL",
+                            value=st.session_state.get("discord_1730_webhook_saved", ""),
+                            placeholder="https://discord.com/api/webhooks/...",
+                            type="password",
+                            key="wh_1730_url_input",
+                        )
+                    with wh_c2:
+                        st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+                        if st.button(
+                            "💾 Save Webhook",
+                            use_container_width=True,
+                            key=f"save_wh_1730_{week_key}",
+                        ):
+                            clean_wh = str(wh_1730_input).strip()
+                            st.session_state["discord_1730_webhook_saved"] = clean_wh
+                            weekly_targets[WEBHOOK_STORAGE_KEY] = clean_wh
+                            save_weekly_targets_storage(weekly_targets)
+                            st.toast("17:30 Discord webhook saved!", icon="💾")
+
                     b_apply, b_discord = st.columns(2)
                     with b_apply:
                         if st.button(
@@ -876,14 +907,27 @@ def render_scheduler_tab():
                             use_container_width=True,
                             key=f"post_1730_discord_{week_key}",
                         ):
-                            final_msg_to_post = st.session_state.get(
-                                f"txt_1730_{week_key}_{msg_hash}", discord_1730_msg
-                            )
-                            ok, msg = send_discord_webhook(DISCORD_WEBHOOK_URL, final_msg_to_post)
-                            if ok:
-                                st.toast("Posted 17:30 roster & show times to Discord!", icon="📣")
+                            active_wh = str(
+                                wh_1730_input
+                                or st.session_state.get("discord_1730_webhook_saved", "")
+                            ).strip()
+                            if not active_wh:
+                                st.error("Paste a Discord Webhook URL above before posting.")
                             else:
-                                st.error(msg)
+                                # Auto-save webhook if changed so it persists for future use
+                                if active_wh != st.session_state.get("discord_1730_webhook_saved", ""):
+                                    st.session_state["discord_1730_webhook_saved"] = active_wh
+                                    weekly_targets[WEBHOOK_STORAGE_KEY] = active_wh
+                                    save_weekly_targets_storage(weekly_targets)
+
+                                final_msg_to_post = st.session_state.get(
+                                    f"txt_1730_{week_key}_{msg_hash}", discord_1730_msg
+                                )
+                                ok, msg = send_discord_webhook(active_wh, final_msg_to_post)
+                                if ok:
+                                    st.toast("Posted 17:30 roster & show times to Discord!", icon="📣")
+                                else:
+                                    st.error(msg)
 
                     with st.expander("📋 Preview / Copy 17:30 Discord Roster Text", expanded=False):
                         st.text_area(
@@ -1068,7 +1112,11 @@ def render_scheduler_tab():
             with st.expander("📣 Discord Schedule Announcement Generator", expanded=False):
                 discord_txt = generate_discord_schedule(edited_sched, week_str=range_str)
                 edited_discord = st.text_area("Discord Message Preview", value=discord_txt, height=260)
-                wh_url = st.text_input("Discord Webhook URL", value=DISCORD_WEBHOOK_URL, type="password")
+                wh_url = st.text_input(
+                    "Discord Webhook URL",
+                    value=st.session_state.get("discord_1730_webhook_saved", DISCORD_WEBHOOK_URL),
+                    type="password",
+                )
                 if st.button("🚀 Publish Schedule to Discord", type="primary"):
                     ok, msg = send_discord_webhook(wh_url, edited_discord)
                     if ok:
