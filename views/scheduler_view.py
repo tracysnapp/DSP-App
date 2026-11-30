@@ -68,37 +68,78 @@ def get_current_amazon_week_info(ref_date: datetime.date = None):
     return amazon_year, week_num
 
 
-def _parse_wave_times_and_showtimes(wave_input_str: str):
+def _build_default_wave_table(total_routes: int) -> pd.DataFrame:
+    """Creates a default 3-wave breakdown summing to `total_routes`."""
+    r1 = int(round(total_routes * 0.40))
+    r2 = int(round(total_routes * 0.35))
+    r3 = max(0, int(total_routes) - r1 - r2)
+    return pd.DataFrame(
+        [
+            {"Wave": "Wave 1", "Wave Time": "09:20 AM", "Routes": r1},
+            {"Wave": "Wave 2", "Wave Time": "09:40 AM", "Routes": r2},
+            {"Wave": "Wave 3", "Wave Time": "10:00 AM", "Routes": r3},
+        ]
+    )
+
+
+def _parse_wave_config_df(wave_cfg_df: pd.DataFrame):
     """
-    Parses comma-separated Amazon wave times (e.g. '09:20 AM, 09:40 AM, 10:00 AM')
-    and returns:
-      - wave_list: list of normalized wave time strings ['9:20 AM', '9:40 AM', ...]
-      - wave_to_show: dict mapping wave_str -> show_time_str (30 minutes prior)
+    Parses the editable Wave Configuration table and returns:
+      - wave_specs: list of dicts [{'wave_label': 'Wave 1', 'wave_time': '9:20 AM', 'show_time': '8:50 AM', 'routes': 15}, ...]
+      - wave_to_show: dict mapping wave_time -> show_time (30 minutes prior)
+      - total_confirmed_routes: int sum of wave routes
     """
-    raw_items = [w.strip() for w in str(wave_input_str).split(",") if w.strip()]
-    wave_list = []
+    wave_specs = []
     wave_to_show = {}
+    total_confirmed_routes = 0
 
-    for item in raw_items:
-        dt = pd.to_datetime(item, format="mixed", errors="coerce")
-        if pd.isna(dt):
-            dt = pd.to_datetime(
-                f"{datetime.date.today().strftime('%Y-%m-%d')} {item}",
-                errors="coerce",
-            )
-        if pd.notna(dt):
-            w_str = dt.strftime("%I:%M %p").lstrip("0")
-            s_dt = dt - pd.Timedelta(minutes=30)
-            s_str = s_dt.strftime("%I:%M %p").lstrip("0")
-            if w_str not in wave_to_show:
-                wave_list.append(w_str)
+    if wave_cfg_df is not None and not wave_cfg_df.empty:
+        for idx, row in wave_cfg_df.iterrows():
+            raw_time = str(row.get("Wave Time", "")).strip()
+            try:
+                rt_cnt = int(float(row.get("Routes", 0)))
+            except Exception:
+                rt_cnt = 0
+            rt_cnt = max(0, rt_cnt)
+
+            if not raw_time or raw_time.lower() in ["nan", "none"]:
+                continue
+
+            dt = pd.to_datetime(raw_time, format="mixed", errors="coerce")
+            if pd.isna(dt):
+                dt = pd.to_datetime(
+                    f"{datetime.date.today().strftime('%Y-%m-%d')} {raw_time}",
+                    errors="coerce",
+                )
+            if pd.notna(dt):
+                w_str = dt.strftime("%I:%M %p").lstrip("0")
+                s_dt = dt - pd.Timedelta(minutes=30)
+                s_str = s_dt.strftime("%I:%M %p").lstrip("0")
+                w_label = str(row.get("Wave", "")).strip() or f"Wave {idx + 1}"
+
+                wave_specs.append(
+                    {
+                        "wave_label": w_label,
+                        "wave_time": w_str,
+                        "show_time": s_str,
+                        "routes": rt_cnt,
+                    }
+                )
                 wave_to_show[w_str] = s_str
+                total_confirmed_routes += rt_cnt
 
-    if not wave_list:
-        wave_list = ["9:30 AM"]
-        wave_to_show = {"9:30 AM": "9:00 AM"}
+    if not wave_specs:
+        wave_specs = [
+            {
+                "wave_label": "Wave 1",
+                "wave_time": "9:20 AM",
+                "show_time": "8:50 AM",
+                "routes": 0,
+            }
+        ]
+        wave_to_show = {"9:20 AM": "8:50 AM"}
 
-    return wave_list, wave_to_show
+    return wave_specs, wave_to_show, total_confirmed_routes
 
 
 def _get_30day_attendance_penalties(att_df: pd.DataFrame) -> dict:
@@ -136,17 +177,17 @@ def _compute_1730_roster_plan(
     week_sched_df: pd.DataFrame,
     target_day_header: str,
     day_headers: list,
+    wave_specs: list,
+    wave_to_show: dict,
     confirmed_routes: int,
     drivers_df: pd.DataFrame,
     standing_rules: dict,
     att_penalties: dict,
-    wave_list: list,
-    wave_to_show: dict,
 ) -> pd.DataFrame:
     """
     Ranks scheduled Driver/Sweeper/On-Call pool for `target_day_header` and assigns:
-      - Ranks 1..confirmed_routes           -> Driver (distributed across waves; Show Time = Wave - 30 min)
-      - Next round(routes * 0.10)           -> Sweeper (defaults to Wave 1 / Show Time = Wave 1 - 30 min)
+      - Ranks 1..confirmed_routes           -> Driver (allocated to each wave's exact route count; Show = Wave - 30m)
+      - Next round(routes * 0.10)           -> Sweeper (assigned Wave 1 Show Time = Wave 1 - 30m)
       - Next round(routes * 0.10)           -> On-Call
       - Remaining scheduled pool            -> Off
     """
@@ -226,9 +267,14 @@ def _compute_1730_roster_plan(
 
     cand_df["Rank"] = cand_df.index + 1
 
-    num_waves = max(1, len(wave_list))
-    first_wave = wave_list[0]
-    first_show = wave_to_show.get(first_wave, "")
+    # Expand exact per-wave route slots in order (e.g., 15 slots of Wave 1, 14 of Wave 2, 9 of Wave 3)
+    wave_slot_assignments = []
+    for ws in wave_specs:
+        for _ in range(ws["routes"]):
+            wave_slot_assignments.append((ws["wave_time"], ws["show_time"]))
+
+    first_wave_time = wave_specs[0]["wave_time"]
+    first_wave_show = wave_specs[0]["show_time"]
 
     new_statuses = []
     assigned_waves = []
@@ -237,16 +283,17 @@ def _compute_1730_roster_plan(
     for idx in range(len(cand_df)):
         if idx < confirmed_routes:
             new_statuses.append("Driver")
-            # Distribute confirmed route drivers evenly across configured waves in rank order
-            wave_idx = min(num_waves - 1, (idx * num_waves) // max(1, confirmed_routes))
-            w_val = wave_list[wave_idx]
+            if idx < len(wave_slot_assignments):
+                w_val, s_val = wave_slot_assignments[idx]
+            else:
+                w_val, s_val = first_wave_time, first_wave_show
             assigned_waves.append(w_val)
-            assigned_shows.append(wave_to_show.get(w_val, ""))
+            assigned_shows.append(s_val)
         elif idx < confirmed_routes + sweeper_cap:
             new_statuses.append("Sweeper")
-            # Sweepers report at Wave 1 show time (30 min before Wave 1) for immediate hot-swaps
-            assigned_waves.append(first_wave)
-            assigned_shows.append(first_show)
+            # Sweepers always share the exact same showtime as Wave 1
+            assigned_waves.append(first_wave_time)
+            assigned_shows.append(first_wave_show)
         elif idx < confirmed_routes + sweeper_cap + oncall_cap:
             new_statuses.append("On-Call")
             assigned_waves.append("")
@@ -278,9 +325,9 @@ def _compute_1730_roster_plan(
 
 
 def _build_1730_discord_notice(
-    plan_df: pd.DataFrame, target_day_label: str, wave_to_show: dict
+    plan_df: pd.DataFrame, target_day_label: str, wave_specs: list, wave_to_show: dict
 ) -> str:
-    """Formats the 17:30 Confirmed Routes (with Show Times), Sweepers, and On-Call notice for Discord."""
+    """Formats the 17:30 Confirmed Routes (grouped by Wave & Show Time), Sweepers, and On-Call notice."""
     drivers_df = plan_df[plan_df["Proposed Shift"] == "Driver"].copy()
     sweepers_df = plan_df[plan_df["Proposed Shift"] == "Sweeper"].copy()
     oncalls = sorted(
@@ -292,6 +339,9 @@ def _build_1730_discord_notice(
         key=lambda n: n.split()[0].upper() if n else "",
     )
 
+    first_wave_time = wave_specs[0]["wave_time"] if wave_specs else ""
+    first_wave_show = wave_specs[0]["show_time"] if wave_specs else ""
+
     lines = [
         f"📋 **FINALIZED ROSTER & SHOW TIMES — {target_day_label.upper()}**",
         f"*(Routes: {len(drivers_df)} | Sweepers: {len(sweepers_df)} | On-Call: {len(oncalls)})*",
@@ -300,24 +350,25 @@ def _build_1730_discord_notice(
     ]
 
     if not drivers_df.empty:
-        # Group confirmed drivers by Wave Time so each wave shows its exact -30 min Show Time
         drivers_df["_first_name"] = (
             drivers_df["Driver Name"].astype(str).str.strip().str.split().str[0].str.upper()
         )
-        wave_groups = list(wave_to_show.keys())
         seen_waves = set()
 
-        for w_time in wave_groups:
+        for ws in wave_specs:
+            w_time = ws["wave_time"]
+            s_time = ws["show_time"]
+            w_lbl = ws["wave_label"]
             sub = drivers_df[drivers_df["Wave Time"] == w_time].sort_values(by="_first_name")
             if not sub.empty:
                 seen_waves.add(w_time)
-                s_time = wave_to_show.get(w_time, "")
-                lines.append(f"**Wave {w_time} → Show Time: `{s_time}` ({len(sub)} drivers)**")
+                lines.append(
+                    f"**{w_lbl} ({w_time}) → Show Time: `{s_time}` ({len(sub)} drivers)**"
+                )
                 for _, r in sub.iterrows():
                     lines.append(f"• {r['Driver Name']} — Show: **{s_time}**")
                 lines.append("")
 
-        # Catch any custom wave entries not in the preset list
         leftover = drivers_df[~drivers_df["Wave Time"].isin(seen_waves)].sort_values(by="_first_name")
         for _, r in leftover.iterrows():
             w_val = str(r.get("Wave Time", "")).strip()
@@ -328,17 +379,16 @@ def _build_1730_discord_notice(
         lines.append("• None")
 
     lines.append("")
-    lines.append(f"🧹 **ROSTERED SWEEPERS ({len(sweepers_df)}):**")
+    swp_header_show = f" — Show Time: `{first_wave_show}` (Wave 1: {first_wave_time})" if first_wave_show else ""
+    lines.append(f"🧹 **ROSTERED SWEEPERS ({len(sweepers_df)}){swp_header_show}:**")
     if not sweepers_df.empty:
         sweepers_df["_first_name"] = (
             sweepers_df["Driver Name"].astype(str).str.strip().str.split().str[0].str.upper()
         )
         sweepers_df = sweepers_df.sort_values(by="_first_name")
         for _, r in sweepers_df.iterrows():
-            s_val = str(r.get("Show Time", "")).strip()
-            w_val = str(r.get("Wave Time", "")).strip()
-            tag = f"Show: **{s_val}** (Wave {w_val})" if s_val else "Show: Wave 1"
-            lines.append(f"• {r['Driver Name']} — {tag}")
+            s_val = str(r.get("Show Time", first_wave_show)).strip()
+            lines.append(f"• {r['Driver Name']} — Show: **{s_val}**")
     else:
         lines.append("• None")
 
@@ -524,9 +574,9 @@ def render_scheduler_tab():
                 expanded=False,
             ):
                 st.caption(
-                    "Enter Amazon's 17:30 soft-finalized route count and wave times for tomorrow."
-                    " Show Times automatically calculate 30 minutes prior to each Amazon wave time,"
-                    " Sweepers (+10%) default to Wave 1 show time, and On-Call standby is capped at +10%."
+                    "Enter tomorrow's Amazon wave times and exact driver/route count per wave."
+                    " Show Times automatically calculate 30 minutes prior to each wave, all"
+                    " Sweepers (+10%) receive Wave 1's show time, and On-Call is capped at +10%."
                 )
                 tomorrow_dt = datetime.date.today() + datetime.timedelta(days=1)
                 default_day_idx = 0
@@ -535,7 +585,7 @@ def render_scheduler_tab():
                         default_day_idx = idx_d
                         break
 
-                rc1, rc2, rc3 = st.columns([1.2, 1.1, 1.7])
+                rc1, rc2 = st.columns([1.2, 2.8])
                 with rc1:
                     target_dh = st.selectbox(
                         "Target Operating Day",
@@ -543,50 +593,80 @@ def render_scheduler_tab():
                         index=default_day_idx,
                         key=f"cut_day_{week_key}",
                     )
-                with rc2:
                     default_rt_cnt = int(
                         expected_routes_dict.get(target_dh, DEFAULT_EXPECTED_ROUTES)
                     )
-                    soft_routes = st.number_input(
-                        "17:30 Soft-Finalized Routes",
-                        min_value=0,
-                        max_value=150,
-                        value=default_rt_cnt,
-                        step=1,
-                        key=f"soft_routes_{week_key}",
-                    )
-                with rc3:
-                    wave_times_input = st.text_input(
-                        "Amazon Wave Times (comma-separated)",
-                        value="09:20 AM, 09:40 AM, 10:00 AM",
-                        help="Show Times are automatically calculated 30 minutes prior to each wave time.",
-                        key=f"wave_times_{week_key}",
+                    if st.button(
+                        "🔄 Reset Wave Counts to Forecast",
+                        use_container_width=True,
+                        key=f"rst_waves_{week_key}_{target_dh}",
+                    ):
+                        st.session_state[f"wave_cfg_state_{week_key}_{target_dh}"] = (
+                            _build_default_wave_table(default_rt_cnt)
+                        )
+                        st.rerun()
+
+                wave_state_key = f"wave_cfg_state_{week_key}_{target_dh}"
+                if wave_state_key not in st.session_state:
+                    st.session_state[wave_state_key] = _build_default_wave_table(default_rt_cnt)
+
+                with rc2:
+                    st.markdown("**Wave Times & Route Counts (Add/Remove Waves as Needed):**")
+                    edited_wave_cfg = st.data_editor(
+                        st.session_state[wave_state_key],
+                        num_rows="dynamic",
+                        column_config={
+                            "Wave": st.column_config.TextColumn("Wave Label", width="small"),
+                            "Wave Time": st.column_config.TextColumn(
+                                "Amazon Wave Time",
+                                help="e.g. 09:20 AM",
+                                width="medium",
+                            ),
+                            "Routes": st.column_config.NumberColumn(
+                                "Drivers / Routes",
+                                min_value=0,
+                                max_value=150,
+                                step=1,
+                                width="small",
+                            ),
+                        },
+                        use_container_width=True,
+                        hide_index=True,
+                        key=f"wave_editor_{week_key}_{target_dh}",
                     )
 
-                wave_list, wave_to_show = _parse_wave_times_and_showtimes(wave_times_input)
+                wave_specs, wave_to_show, soft_routes = _parse_wave_config_df(edited_wave_cfg)
+                wave_list = [ws["wave_time"] for ws in wave_specs]
+                first_wave_time = wave_specs[0]["wave_time"]
+                first_wave_show = wave_specs[0]["show_time"]
+
                 sweeper_target = int(round(soft_routes * 0.10))
                 oncall_target = int(round(soft_routes * 0.10))
                 total_active_needed = soft_routes + sweeper_target
 
                 wave_summary_str = " | ".join(
-                    [f"Wave {w} → **Show {s}**" for w, s in wave_to_show.items()]
+                    [
+                        f"{ws['wave_label']} ({ws['wave_time']}, **{ws['routes']}** rts) → Show **{ws['show_time']}**"
+                        for ws in wave_specs
+                    ]
                 )
                 st.info(
-                    f"**Allocation:** Routes: **{soft_routes}** | Sweepers (+10%): **{sweeper_target}**"
-                    f" (Total Active: **{total_active_needed}**) | On-Call Cap (+10%): **{oncall_target}**\n\n"
-                    f"**Wave & Show Times (-30 min):** {wave_summary_str}"
+                    f"**Total Confirmed Routes:** **{soft_routes}** | **Sweepers (+10%):** **{sweeper_target}**"
+                    f" (Show: **{first_wave_show}**, same as Wave 1) | **Total Active:** **{total_active_needed}**"
+                    f" | **On-Call Cap (+10%):** **{oncall_target}**\n\n"
+                    f"**Wave Breakdown:** {wave_summary_str}"
                 )
 
                 plan_df = _compute_1730_roster_plan(
                     week_sched_df=week_sched_df,
                     target_day_header=target_dh,
                     day_headers=day_headers,
+                    wave_specs=wave_specs,
+                    wave_to_show=wave_to_show,
                     confirmed_routes=int(soft_routes),
                     drivers_df=drivers_df,
                     standing_rules=standing_rules,
                     att_penalties=att_penalties,
-                    wave_list=wave_list,
-                    wave_to_show=wave_to_show,
                 )
 
                 if not plan_df.empty:
@@ -629,14 +709,17 @@ def render_scheduler_tab():
                         key=f"plan_editor_{week_key}_{target_dh}",
                     )
 
-                    # Re-sync Show Time whenever Proposed Shift or Wave Time is edited in the table
+                    # Sync Show Time: Sweepers always get Wave 1 showtime; Drivers get Wave - 30 min
                     synced_plan = edited_plan.copy()
                     for idx_p, r_p in synced_plan.iterrows():
                         sh_code = str(r_p.get("Proposed Shift", "")).strip()
                         w_val = str(r_p.get("Wave Time", "")).strip()
-                        if sh_code in ["Driver", "Sweeper"]:
+                        if sh_code == "Sweeper":
+                            synced_plan.at[idx_p, "Wave Time"] = first_wave_time
+                            synced_plan.at[idx_p, "Show Time"] = first_wave_show
+                        elif sh_code == "Driver":
                             if not w_val or w_val not in wave_to_show:
-                                w_val = wave_list[0]
+                                w_val = first_wave_time
                                 synced_plan.at[idx_p, "Wave Time"] = w_val
                             synced_plan.at[idx_p, "Show Time"] = wave_to_show[w_val]
                         else:
@@ -676,7 +759,7 @@ def render_scheduler_tab():
                             st.rerun()
 
                     discord_1730_msg = _build_1730_discord_notice(
-                        synced_plan, target_dh, wave_to_show
+                        synced_plan, target_dh, wave_specs, wave_to_show
                     )
                     with b_discord:
                         if st.button(
