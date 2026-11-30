@@ -137,6 +137,8 @@ def generate_discord_schedule(schedule_df, week_str="18-Oct to 24-Oct"):
         s = str(val).strip().upper()
         if s in ["DRIVER"]:
             return "Driver"
+        elif s in ["SWEEPER"]:
+            return "Sweeper"
         elif s in ["HELPER"]:
             return "Helper"
         elif s in ["OPS-AM", "OPS-PM", "OPS", "OPS DISPATCH", "OPS CLOSEOUT"]:
@@ -214,7 +216,6 @@ def generate_schedule_pdf(
     margin_x = 34
     usable_w = page_w - (2 * margin_x)
 
-    # Prepare & sort rows alphabetically by Team Member name
     if schedule_df is None or schedule_df.empty:
         df = pd.DataFrame(columns=["Driver Name"] + day_headers)
     else:
@@ -243,6 +244,8 @@ def generate_schedule_pdf(
             return "OPS"
         if u in ["DRIVER"]:
             return "Driver"
+        if u in ["SWEEPER"]:
+            return "Sweeper"
         if u in ["HELPER"]:
             return "Helper"
         if u in ["ON-CALL", "ON CALL", "STANDBY"]:
@@ -259,7 +262,7 @@ def generate_schedule_pdf(
         for d_prefix in days_order:
             src_col = col_map.get(d_prefix)
             cell_txt = format_pdf_cell(row.get(src_col, "")) if src_col else ""
-            if cell_txt != "":
+            if cell_txt != "" and cell_txt != "On-Call":
                 active_days += 1
             day_cells.append(cell_txt)
         formatted_rows.append([member_name] + day_cells + [str(active_days)])
@@ -267,7 +270,6 @@ def generate_schedule_pdf(
     if not formatted_rows:
         formatted_rows = [["No scheduled team members", "", "", "", "", "", "", "", "0"]]
 
-    # Date strings
     if day_dates and len(day_dates) >= 7:
         start_dt = day_dates[0]
         end_dt = day_dates[6]
@@ -290,15 +292,13 @@ def generate_schedule_pdf(
     )
 
     total_pages = max(1, math.ceil(len(formatted_rows) / rows_per_page))
-    col_widths = [180] + [72] * 7 + [40]  # Sums to 724 pt (matches usable_w)
+    col_widths = [180] + [72] * 7 + [40]
 
     for page_idx in range(total_pages):
         chunk = formatted_rows[
             page_idx * rows_per_page : (page_idx + 1) * rows_per_page
         ]
 
-        # --- TOP LEFT BRANDING & TITLE ---
-        # Navy badge
         badge_x = margin_x
         badge_y = page_h - 68
         badge_w = 54
@@ -327,7 +327,6 @@ def generate_schedule_pdf(
             text_x, page_h - 85, "SCHEDULE ASSIGNMENTS | Weekly notes excluded"
         )
 
-        # --- TOP RIGHT STATUS CARD ---
         box_w = 138
         box_h = 46
         box_x = page_w - margin_x - box_w
@@ -349,20 +348,17 @@ def generate_schedule_pdf(
             box_x + box_w - 8, box_y + 8, f"Generated {generated_str}"
         )
 
-        # Divider line under header
         header_line_y = page_h - 94
         c.setStrokeColor(colors.HexColor("#E5E7EB"))
         c.setLineWidth(0.8)
         c.line(margin_x, header_line_y, page_w - margin_x, header_line_y)
 
-        # --- SCHEDULE TABLE ---
         table_data = [col_headers] + chunk
         row_heights = [26] + [23] * len(chunk)
 
         tbl = Table(table_data, colWidths=col_widths, rowHeights=row_heights)
         tbl_style = TableStyle(
             [
-                # Header styling
                 ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#F3F4F6")),
                 ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor("#111827")),
                 ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
@@ -372,20 +368,17 @@ def generate_schedule_pdf(
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("LEFTPADDING", (0, 0), (-1, -1), 7),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 7),
-                # Body styling
                 ("FONTNAME", (0, 1), (0, -1), "Helvetica-Bold"),
                 ("FONTNAME", (1, 1), (-2, -1), "Helvetica"),
                 ("FONTNAME", (-1, 1), (-1, -1), "Helvetica-Bold"),
                 ("FONTSIZE", (0, 1), (-1, -1), 8.5),
                 ("TEXTCOLOR", (0, 1), (-1, -1), colors.HexColor("#1F2937")),
-                # Grid lines
                 ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#D1D5DB")),
                 ("LINEABOVE", (0, 0), (-1, 0), 1.0, colors.HexColor("#9CA3AF")),
                 ("LINEBELOW", (0, 0), (-1, 0), 1.0, colors.HexColor("#9CA3AF")),
             ]
         )
 
-        # Subtle alternating row shading & pill-like highlight for active shifts
         for r_idx in range(1, len(table_data)):
             if r_idx % 2 == 0:
                 tbl_style.add(
@@ -409,6 +402,22 @@ def generate_schedule_pdf(
                     tbl_style.add(
                         "FONTNAME", (c_idx, r_idx), (c_idx, r_idx), "Helvetica-Bold"
                     )
+                elif val == "Sweeper":
+                    tbl_style.add(
+                        "BACKGROUND",
+                        (c_idx, r_idx),
+                        (c_idx, r_idx),
+                        colors.HexColor("#FEF3C7"),
+                    )
+                    tbl_style.add(
+                        "TEXTCOLOR",
+                        (c_idx, r_idx),
+                        (c_idx, r_idx),
+                        colors.HexColor("#92400E"),
+                    )
+                    tbl_style.add(
+                        "FONTNAME", (c_idx, r_idx), (c_idx, r_idx), "Helvetica-Bold"
+                    )
                 elif val == "Helper":
                     tbl_style.add(
                         "BACKGROUND",
@@ -428,7 +437,6 @@ def generate_schedule_pdf(
         tbl_y = header_line_y - 10 - tbl_h
         tbl.drawOn(c, margin_x, tbl_y)
 
-        # --- FOOTER ---
         footer_line_y = 42
         c.setStrokeColor(colors.HexColor("#E5E7EB"))
         c.setLineWidth(0.7)
@@ -439,7 +447,7 @@ def generate_schedule_pdf(
         c.drawString(
             margin_x,
             29,
-            "Days excludes blank, Off, PTO and Requested off. Blank means unassigned.",
+            "Days excludes blank, Off, On-Call, PTO and Requested off. Blank means unassigned.",
         )
         c.drawString(margin_x, 18, f"JNA Logistics | {week_start_iso}")
         c.drawRightString(
@@ -567,6 +575,44 @@ def _would_exceed_consecutive_limit(
     return False
 
 
+def _compute_attendance_penalty_map(attendance_log_df=None):
+    """Computes trailing 30-day attendance penalty points per driver (lowercase)."""
+    if attendance_log_df is None:
+        try:
+            from engine import load_local_attendance_log
+            attendance_log_df = load_local_attendance_log()
+        except Exception:
+            attendance_log_df = pd.DataFrame()
+
+    penalties = {}
+    if attendance_log_df is None or attendance_log_df.empty or "Driver Name" not in attendance_log_df.columns:
+        return penalties
+
+    cutoff = datetime.date.today() - datetime.timedelta(days=30)
+    for _, row in attendance_log_df.iterrows():
+        dn = str(row.get("Driver Name", "")).strip().lower()
+        if not dn:
+            continue
+        try:
+            if pd.to_datetime(row.get("Date")).date() < cutoff:
+                continue
+        except Exception:
+            pass
+
+        inf = str(row.get("Infraction Type", "")).upper()
+        if "NCNS" in inf or "NO-CALL" in inf or "NO-SHOW" in inf:
+            pts = 15.0
+        elif "CALL-OUT" in inf or "CALL OUT" in inf or "CALLOUT" in inf:
+            pts = 6.0
+        elif "LATE" in inf:
+            pts = 2.0
+        else:
+            pts = 0.0
+        penalties[dn] = penalties.get(dn, 0.0) + pts
+
+    return penalties
+
+
 def auto_generate_pattern_weekly_schedule(
     schedule_df,
     day_headers,
@@ -578,21 +624,23 @@ def auto_generate_pattern_weekly_schedule(
     max_consecutive_days=5,
     clear_existing_non_pto=False,
     standing_rules_dict=None,
+    attendance_log_df=None,
 ):
     """
-    Two-pass, role-aware, demand-balanced auto-scheduler with Standing Schedule Locks:
+    Two-pass, role-aware, demand-balanced auto-scheduler with Standing Schedule Locks
+    and 30-day Attendance Reliability weighting:
     - Step 0: Applies Standing / Fixed Weekly Schedule rules first (and locks anyone with
       `lock_only_fixed_days=True` so they are never scheduled outside their fixed days).
     - Pass 1: Ensures every remaining available team member receives at least `min_shifts_per_driver`
-      (2 shifts/week) in scorecard-rank order so lower-ranked drivers aren't shut out.
-    - Pass 2: Tops up drivers in scorecard-rank order up to `target_shifts_per_driver` (4 shifts/week)
-      within daily +15% buffered targets.
+      (2 shifts/week) in reliability-adjusted scorecard-rank order.
+    - Pass 2: Tops up drivers in reliability-adjusted scorecard-rank order up to
+      `target_shifts_per_driver` (4 shifts/week) within daily +15% buffered targets.
     """
     if schedule_df is None or schedule_df.empty:
         return schedule_df
 
     df = schedule_df.copy()
-    work_shifts = ["Driver", "Helper", "OPS-AM", "OPS-PM"]
+    work_shifts = ["Driver", "Sweeper", "Helper", "OPS-AM", "OPS-PM"]
     protected_statuses = ["Rqst Off", "Off", "On-Call"]
 
     if clear_existing_non_pto:
@@ -620,6 +668,7 @@ def auto_generate_pattern_weekly_schedule(
     pref_map = {}
     score_map = {}
     role_map = {}
+    att_penalties = _compute_attendance_penalty_map(attendance_log_df)
 
     if (
         drivers_df is not None
@@ -654,17 +703,17 @@ def auto_generate_pattern_weekly_schedule(
                 role_map[d_name] = str(r.get(r_col, "Driver Associate")).strip()
             if s_col:
                 try:
-                    score_map[d_name] = float(r.get(s_col, 100.0))
+                    base_sc = float(r.get(s_col, 100.0))
                 except Exception:
-                    score_map[d_name] = 100.0
+                    base_sc = 100.0
+                score_map[d_name] = base_sc - att_penalties.get(d_name, 0.0)
 
     df["__temp_score"] = (
         df["Driver Name"]
         .astype(str)
         .str.strip()
         .str.lower()
-        .map(score_map)
-        .fillna(100.0)
+        .map(lambda n: score_map.get(n, 100.0 - att_penalties.get(n, 0.0)))
     )
     df = df.sort_values(by="__temp_score", ascending=False).reset_index(drop=True)
 
@@ -693,7 +742,6 @@ def auto_generate_pattern_weekly_schedule(
         for idx, row in df.iterrows():
             d_name = str(row.get("Driver Name", "")).strip().lower()
 
-            # Skip drivers whose standing schedule locks them strictly to their fixed days
             if d_name in locked_fixed_drivers:
                 continue
 
@@ -777,11 +825,11 @@ def auto_generate_pattern_weekly_schedule(
                     pm_count = len(df[df[dh] == "OPS-PM"])
                     shift_label = "OPS-AM" if am_count <= pm_count else "OPS-PM"
                 elif "sweeper" in driver_role:
-                    shift_label = "Helper"
+                    shift_label = "Sweeper"
                 else:
                     active_drivers_today = len(df[df[dh] == "Driver"])
                     shift_label = (
-                        "Driver" if active_drivers_today < base_target else "Helper"
+                        "Driver" if active_drivers_today < base_target else "Sweeper"
                     )
 
                 df.at[idx, dh] = shift_label
@@ -845,9 +893,9 @@ def calculate_driver_attendance_metrics(schedule_df, attendance_log_df):
 
                 if "LATE" in itype:
                     infractions_by_driver[d]["LATE"] += 1
-                elif "CALL-OUT" in itype or "CALLOUT" in itype:
+                elif "CALL-OUT" in itype or "CALLOUT" in itype or "CALL OUT" in itype:
                     infractions_by_driver[d]["CALLOUT"] += 1
-                elif "NO-SHOW" in itype or "NOSHOW" in itype:
+                elif "NO-SHOW" in itype or "NOSHOW" in itype or "NCNS" in itype or "NO-CALL" in itype:
                     infractions_by_driver[d]["NOSHOW"] += 1
                 elif "INCOMPLETE" in itype or "LEFT EARLY" in itype:
                     infractions_by_driver[d]["INCOMPLETE"] += 1
@@ -867,6 +915,7 @@ def calculate_driver_attendance_metrics(schedule_df, attendance_log_df):
             shift_val = str(row.get(col, "")).strip().upper()
             if shift_val in [
                 "DRIVER",
+                "SWEEPER",
                 "HELPER",
                 "OPS-AM",
                 "OPS-PM",
