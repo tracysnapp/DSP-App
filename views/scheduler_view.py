@@ -30,6 +30,7 @@ DAY_PREFIXES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 DEFAULT_EXPECTED_ROUTES = 40
 WORK_CODES = ["Driver", "Sweeper", "Helper", "OPS-AM", "OPS-PM"]
 WEBHOOK_STORAGE_KEY = "__discord_1730_webhook__"
+DISCORD_MAX_CHARS = 2000
 
 # 5-minute wave time options from 7:00 AM to 2:55 PM
 WAVE_TIME_OPTIONS = [
@@ -226,7 +227,7 @@ def _compute_1730_roster_plan(
 ) -> pd.DataFrame:
     """
     Ranks scheduled Driver/Sweeper/Helper/On-Call pool for `target_day_header` and assigns:
-      - Scheduled Helpers                    -> Helper (preserved; defaults to Wave 1 Show Time)
+      - Scheduled Helpers                    -> Helper (preserved; assigned Wave 1 Show Time)
       - Ranks 1..confirmed_routes            -> Driver (allocated to each wave's exact route count; Show = Wave - 30m)
       - Next round(routes * 0.10)            -> Sweeper (assigned Wave 1 Show Time = Wave 1 - 30m)
       - Next round(routes * 0.10)            -> On-Call
@@ -353,7 +354,7 @@ def _compute_1730_roster_plan(
     else:
         cand_df = pd.DataFrame()
 
-    # 2. Preserve Scheduled Helpers (defaulting to Wave 1 Show Time)
+    # 2. Preserve Scheduled Helpers (assigned Wave 1 Show Time)
     if helper_candidates:
         hlp_df = pd.DataFrame(helper_candidates).sort_values(by=["Driver Name"]).reset_index(drop=True)
         hlp_df["Proposed Shift"] = "Helper"
@@ -385,10 +386,23 @@ def _compute_1730_roster_plan(
 def _build_1730_discord_notice(
     plan_df: pd.DataFrame, target_day_label: str, wave_specs: list, wave_to_show: dict
 ) -> str:
-    """Formats the 17:30 Confirmed Routes (grouped by Wave & Show Time), Sweepers, Helpers, and On-Call notice."""
-    drivers_df = plan_df[plan_df["Proposed Shift"] == "Driver"].copy()
-    sweepers_df = plan_df[plan_df["Proposed Shift"] == "Sweeper"].copy()
-    helpers_df = plan_df[plan_df["Proposed Shift"] == "Helper"].copy()
+    """
+    Formats the 17:30 Confirmed Roster notice within Discord's 2,000-character limit.
+    All Sweepers and Helpers are shown as regular Drivers on Wave 1's showtime so only
+    dispatch sees their internal Sweeper/Helper designation.
+    """
+    first_wave_time = wave_specs[0]["wave_time"] if wave_specs else "10:10 AM"
+    first_wave_show = wave_specs[0]["show_time"] if wave_specs else "9:40 AM"
+
+    # Merge Driver, Sweeper, and Helper into the public driver list; place Sweepers/Helpers in Wave 1
+    active_drivers_df = plan_df[
+        plan_df["Proposed Shift"].isin(["Driver", "Sweeper", "Helper"])
+    ].copy()
+    if not active_drivers_df.empty:
+        is_swp_or_hlp = active_drivers_df["Proposed Shift"].isin(["Sweeper", "Helper"])
+        active_drivers_df.loc[is_swp_or_hlp, "Wave Time"] = first_wave_time
+        active_drivers_df.loc[is_swp_or_hlp, "Show Time"] = first_wave_show
+
     oncalls = sorted(
         plan_df[plan_df["Proposed Shift"] == "On-Call"]["Driver Name"].tolist(),
         key=lambda n: n.split()[0].upper() if n else "",
@@ -398,90 +412,84 @@ def _build_1730_discord_notice(
         key=lambda n: n.split()[0].upper() if n else "",
     )
 
-    first_wave_time = wave_specs[0]["wave_time"] if wave_specs else ""
-    first_wave_show = wave_specs[0]["show_time"] if wave_specs else ""
+    summary_parts = [f"Drivers: {len(active_drivers_df)}", f"On-Call: {len(oncalls)}"]
 
-    summary_parts = [f"Routes: {len(drivers_df)}", f"Sweepers: {len(sweepers_df)}"]
-    if not helpers_df.empty:
-        summary_parts.append(f"Helpers: {len(helpers_df)}")
-    summary_parts.append(f"On-Call: {len(oncalls)}")
+    def _render_notice(inline_names: bool = False) -> str:
+        lines = [
+            f"📋 **FINALIZED ROSTER — {target_day_label.upper()}**",
+            f"*({' | '.join(summary_parts)})*",
+            "",
+            f"🚐 **CONFIRMED DRIVERS ({len(active_drivers_df)}):**",
+        ]
 
-    lines = [
-        f"📋 **FINALIZED ROSTER & SHOW TIMES — {target_day_label.upper()}**",
-        f"*({' | '.join(summary_parts)})*",
-        "",
-        f"🚐 **CONFIRMED ROUTE DRIVERS ({len(drivers_df)}):**",
-    ]
+        if not active_drivers_df.empty:
+            active_drivers_df["_first_name"] = (
+                active_drivers_df["Driver Name"]
+                .astype(str)
+                .str.strip()
+                .str.split()
+                .str[0]
+                .str.upper()
+            )
+            seen_waves = set()
 
-    if not drivers_df.empty:
-        drivers_df["_first_name"] = (
-            drivers_df["Driver Name"].astype(str).str.strip().str.split().str[0].str.upper()
-        )
-        seen_waves = set()
-
-        for ws in wave_specs:
-            w_time = ws["wave_time"]
-            s_time = ws["show_time"]
-            w_lbl = ws["wave_label"]
-            sub = drivers_df[drivers_df["Wave Time"] == w_time].sort_values(by="_first_name")
-            if not sub.empty:
-                seen_waves.add(w_time)
-                lines.append(
-                    f"**{w_lbl} ({w_time}) → Show Time: `{s_time}` ({len(sub)} drivers)**"
+            for ws in wave_specs:
+                w_time = ws["wave_time"]
+                s_time = ws["show_time"]
+                w_lbl = ws["wave_label"]
+                sub = active_drivers_df[active_drivers_df["Wave Time"] == w_time].sort_values(
+                    by="_first_name"
                 )
-                for _, r in sub.iterrows():
-                    lines.append(f"• {r['Driver Name']} — Show: **{s_time}**")
-                lines.append("")
+                if not sub.empty:
+                    seen_waves.add(w_time)
+                    names = [str(n).strip() for n in sub["Driver Name"].tolist()]
+                    lines.append(f"**{w_lbl} ({w_time}) — Show: `{s_time}` ({len(names)})**")
+                    if inline_names:
+                        lines.append(", ".join(names))
+                    else:
+                        lines.extend([f"• {n}" for n in names])
 
-        leftover = drivers_df[~drivers_df["Wave Time"].isin(seen_waves)].sort_values(by="_first_name")
-        for _, r in leftover.iterrows():
-            w_val = str(r.get("Wave Time", "")).strip()
-            s_val = str(r.get("Show Time", "")).strip()
-            tag = f"Show: **{s_val}** (Wave {w_val})" if s_val else "Show: Normal Wave"
-            lines.append(f"• {r['Driver Name']} — {tag}")
-    else:
-        lines.append("• None")
+            leftover = active_drivers_df[
+                ~active_drivers_df["Wave Time"].isin(seen_waves)
+            ].sort_values(by="_first_name")
+            if not leftover.empty:
+                for _, r in leftover.iterrows():
+                    s_val = str(r.get("Show Time", first_wave_show)).strip()
+                    tag = f" (`{s_val}`)" if s_val else ""
+                    lines.append(f"• {str(r['Driver Name']).strip()}{tag}")
+        else:
+            lines.append("• None")
 
-    lines.append("")
-    swp_header_show = (
-        f" — Show Time: `{first_wave_show}` (Wave 1: {first_wave_time})"
-        if first_wave_show
-        else ""
-    )
-    lines.append(f"🧹 **ROSTERED SWEEPERS ({len(sweepers_df)}){swp_header_show}:**")
-    if not sweepers_df.empty:
-        sweepers_df["_first_name"] = (
-            sweepers_df["Driver Name"].astype(str).str.strip().str.split().str[0].str.upper()
-        )
-        sweepers_df = sweepers_df.sort_values(by="_first_name")
-        for _, r in sweepers_df.iterrows():
-            s_val = str(r.get("Show Time", first_wave_show)).strip()
-            lines.append(f"• {r['Driver Name']} — Show: **{s_val}**")
-    else:
-        lines.append("• None")
-
-    if not helpers_df.empty:
         lines.append("")
-        lines.append(f"🤝 **ROSTERED HELPERS ({len(helpers_df)}):**")
-        helpers_df["_first_name"] = (
-            helpers_df["Driver Name"].astype(str).str.strip().str.split().str[0].str.upper()
-        )
-        helpers_df = helpers_df.sort_values(by="_first_name")
-        for _, r in helpers_df.iterrows():
-            s_val = str(r.get("Show Time", first_wave_show)).strip()
-            w_val = str(r.get("Wave Time", first_wave_time)).strip()
-            lines.append(f"• {r['Driver Name']} — Show: **{s_val}** (Wave {w_val})")
+        lines.append(f"📲 **ON-CALL STANDBY ({len(oncalls)}) — Keep Phone Available 08:30–11:00 AM:**")
+        if oncalls:
+            if inline_names:
+                lines.append(", ".join([str(o).strip() for o in oncalls]))
+            else:
+                lines.extend([f"• {str(o).strip()}" for o in oncalls])
+        else:
+            lines.append("• None")
 
-    lines.append("")
-    lines.append(f"📲 **ON-CALL STANDBY ({len(oncalls)}) — Keep Phone Available 08:30–11:00 AM:**")
-    lines.extend([f"• {o}" for o in oncalls] if oncalls else ["• None"])
+        if offs:
+            lines.append("")
+            lines.append(f"🏠 **RELEASED / OFF ({len(offs)}):**")
+            if inline_names:
+                lines.append(", ".join([str(x).strip() for x in offs]))
+            else:
+                lines.extend([f"• {str(x).strip()}" for x in offs])
 
-    if offs:
-        lines.append("")
-        lines.append(f"🏠 **RELEASED / OFF DUE TO ROUTE REDUCTION ({len(offs)}):**")
-        lines.extend([f"• {x}" for x in offs])
+        return "\n".join(lines)
 
-    return "\n".join(lines)
+    # Try clean bulleted layout first; fall back to compact inline layout if > 2000 chars
+    msg = _render_notice(inline_names=False)
+    if len(msg) > DISCORD_MAX_CHARS:
+        msg = _render_notice(inline_names=True)
+
+    # Final hard safety guard so Discord never rejects a message for exceeding 2000 chars
+    if len(msg) > DISCORD_MAX_CHARS:
+        msg = msg[: DISCORD_MAX_CHARS - 25].rstrip() + "\n*(Truncated at 2000 chars)*"
+
+    return msg
 
 
 def render_scheduler_tab():
@@ -663,7 +671,8 @@ def render_scheduler_tab():
                 st.caption(
                     "Enter tomorrow's 17:30 finalized route count and number of waves (default 4 waves:"
                     " 10:10 AM, 10:55 AM, 11:00 AM, 11:15 AM). Show Times automatically calculate"
-                    " 30 minutes prior to each wave, Sweepers (+10%) match Wave 1's show time, and On-Call is capped at +10%."
+                    " 30 minutes prior to each wave, Sweepers (+10%) and Helpers match Wave 1's show time"
+                    " (and post as Wave 1 Drivers on Discord), and On-Call is capped at +10%."
                 )
                 tomorrow_dt = datetime.date.today() + datetime.timedelta(days=1)
                 default_day_idx = 0
@@ -824,15 +833,15 @@ def render_scheduler_tab():
                         key=f"plan_editor_{week_key}_{target_dh}_{soft_routes}_{wave_cfg_hash}",
                     )
 
-                    # Sync Show Time: Sweepers always get Wave 1 showtime; Drivers/Helpers get Wave - 30 min
+                    # Sync Show Time: Sweepers & Helpers always get Wave 1 showtime; Drivers get Wave - 30 min
                     synced_plan = edited_plan.copy()
                     for idx_p, r_p in synced_plan.iterrows():
                         sh_code = str(r_p.get("Proposed Shift", "")).strip()
                         w_val = str(r_p.get("Wave Time", "")).strip()
-                        if sh_code == "Sweeper":
+                        if sh_code in ["Sweeper", "Helper"]:
                             synced_plan.at[idx_p, "Wave Time"] = first_wave_time
                             synced_plan.at[idx_p, "Show Time"] = first_wave_show
-                        elif sh_code in ["Driver", "Helper"]:
+                        elif sh_code == "Driver":
                             if not w_val or w_val not in wave_to_show:
                                 w_val = first_wave_time
                                 synced_plan.at[idx_p, "Wave Time"] = w_val
@@ -914,7 +923,6 @@ def render_scheduler_tab():
                             if not active_wh:
                                 st.error("Paste a Discord Webhook URL above before posting.")
                             else:
-                                # Auto-save webhook if changed so it persists for future use
                                 if active_wh != st.session_state.get("discord_1730_webhook_saved", ""):
                                     st.session_state["discord_1730_webhook_saved"] = active_wh
                                     weekly_targets[WEBHOOK_STORAGE_KEY] = active_wh
@@ -923,13 +931,19 @@ def render_scheduler_tab():
                                 final_msg_to_post = st.session_state.get(
                                     f"txt_1730_{week_key}_{msg_hash}", discord_1730_msg
                                 )
-                                ok, msg = send_discord_webhook(active_wh, final_msg_to_post)
-                                if ok:
-                                    st.toast("Posted 17:30 roster & show times to Discord!", icon="📣")
+                                if len(final_msg_to_post) > DISCORD_MAX_CHARS:
+                                    st.error(
+                                        f"Message is {len(final_msg_to_post)} characters (Discord limit is {DISCORD_MAX_CHARS})."
+                                    )
                                 else:
-                                    st.error(msg)
+                                    ok, msg = send_discord_webhook(active_wh, final_msg_to_post)
+                                    if ok:
+                                        st.toast("Posted 17:30 roster & show times to Discord!", icon="📣")
+                                    else:
+                                        st.error(msg)
 
                     with st.expander("📋 Preview / Copy 17:30 Discord Roster Text", expanded=False):
+                        st.caption(f"Character Count: **{len(discord_1730_msg)} / {DISCORD_MAX_CHARS}**")
                         st.text_area(
                             "17:30 Roster Message",
                             value=discord_1730_msg,
