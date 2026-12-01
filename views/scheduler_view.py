@@ -388,8 +388,8 @@ def _build_1730_discord_notice(
 ) -> str:
     """
     Formats the 17:30 Confirmed Roster notice within Discord's 2,000-character limit.
-    All Sweepers and Helpers are shown as regular Drivers on Wave 1's showtime so only
-    dispatch sees their internal Sweeper/Helper designation.
+    Tags @everyone, omits headcounts, and shows all Sweepers and Helpers as regular
+    Drivers on Wave 1's showtime so only dispatch sees their internal designation.
     """
     first_wave_time = wave_specs[0]["wave_time"] if wave_specs else "10:10 AM"
     first_wave_show = wave_specs[0]["show_time"] if wave_specs else "9:40 AM"
@@ -412,14 +412,12 @@ def _build_1730_discord_notice(
         key=lambda n: n.split()[0].upper() if n else "",
     )
 
-    summary_parts = [f"Drivers: {len(active_drivers_df)}", f"On-Call: {len(oncalls)}"]
-
     def _render_notice(inline_names: bool = False) -> str:
         lines = [
+            "@everyone",
             f"📋 **FINALIZED ROSTER — {target_day_label.upper()}**",
-            f"*({' | '.join(summary_parts)})*",
             "",
-            f"🚐 **CONFIRMED DRIVERS ({len(active_drivers_df)}):**",
+            "🚐 **CONFIRMED DRIVERS:**",
         ]
 
         if not active_drivers_df.empty:
@@ -443,7 +441,7 @@ def _build_1730_discord_notice(
                 if not sub.empty:
                     seen_waves.add(w_time)
                     names = [str(n).strip() for n in sub["Driver Name"].tolist()]
-                    lines.append(f"**{w_lbl} ({w_time}) — Show: `{s_time}` ({len(names)})**")
+                    lines.append(f"**{w_lbl} ({w_time}) — Show: `{s_time}`**")
                     if inline_names:
                         lines.append(", ".join(names))
                     else:
@@ -461,7 +459,7 @@ def _build_1730_discord_notice(
             lines.append("• None")
 
         lines.append("")
-        lines.append(f"📲 **ON-CALL STANDBY ({len(oncalls)}) — Keep Phone Available 08:30–11:00 AM:**")
+        lines.append("📲 **ON-CALL STANDBY — Keep Phone Available 08:30–11:00 AM:**")
         if oncalls:
             if inline_names:
                 lines.append(", ".join([str(o).strip() for o in oncalls]))
@@ -472,7 +470,7 @@ def _build_1730_discord_notice(
 
         if offs:
             lines.append("")
-            lines.append(f"🏠 **RELEASED / OFF ({len(offs)}):**")
+            lines.append("🏠 **RELEASED / OFF:**")
             if inline_names:
                 lines.append(", ".join([str(x).strip() for x in offs]))
             else:
