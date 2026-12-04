@@ -1,6 +1,7 @@
 import datetime
 import hashlib
 import math
+import uuid
 import pandas as pd
 import streamlit as st
 from engine import (
@@ -25,6 +26,8 @@ from modules.schedule import (
     auto_generate_pattern_weekly_schedule,
     generate_discord_schedule,
     generate_schedule_pdf,
+    get_driver_rule_constraints,
+    normalize_standing_rules,
     send_discord_webhook,
 )
 
@@ -283,10 +286,13 @@ def _compute_1730_roster_plan(
             continue
 
         nm_lower = name.lower()
-        rule = standing_rules.get(nm_lower, {})
+        constraints = get_driver_rule_constraints(standing_rules, nm_lower)
+        if day_prefix in constraints["blocked_days"]:
+            continue
+
         is_locked = (
-            day_prefix in rule.get("days", [])
-            and rule.get("shift", "") in ["Driver", "Sweeper", "Helper"]
+            day_prefix in constraints["fixed_shifts"]
+            and constraints["fixed_shifts"][day_prefix] in ["Driver", "Sweeper", "Helper"]
         )
 
         other_shifts = sum(
@@ -561,7 +567,7 @@ def render_scheduler_tab():
         st.session_state["drivers_df"] = drivers_df
 
     pto_df = load_long_range_pto_storage()
-    standing_rules = load_standing_schedules_storage()
+    standing_rules = normalize_standing_rules(load_standing_schedules_storage())
     weekly_targets = load_weekly_targets_storage()
     att_df = load_local_attendance_log()
     att_penalties = _get_30day_attendance_penalties(att_df)
@@ -1294,67 +1300,206 @@ def render_scheduler_tab():
         with c_right:
             st.markdown("### 🔒 Standing / Fixed Weekly Schedule Rules")
             st.caption(
-                "Force-assign recurring shifts (e.g., OPS Manager, Dispatchers, or fixed-day drivers) before auto-scheduling."
+                "Add multiple recurring rules per team member: fixed days (e.g., Mon/Tue OPS-AM),"
+                " weekly shift quotas (e.g., 2 days OPS-AM + 2 days Driver), or 'Cannot Work' blackout days."
             )
-            with st.form("standing_rule_form"):
-                driver_names = (
-                    sorted(drivers_df["Driver Name"].dropna().unique().tolist())
-                    if drivers_df is not None and not drivers_df.empty
-                    else []
-                )
-                rule_driver = (
-                    st.selectbox("Select Team Member", options=driver_names, key="rule_driver_sel")
-                    if driver_names
-                    else st.text_input("Team Member Name")
-                )
-                rule_days = st.multiselect("Fixed Working Days", options=DAY_PREFIXES)
-                rule_shift = st.selectbox(
-                    "Assigned Shift Code", options=["Driver", "Sweeper", "Helper", "OPS-AM", "OPS-PM", "On-Call"]
-                )
-                lock_only = st.checkbox(
-                    "Lock strictly to these fixed days (do not auto-schedule extra days)",
-                    value=True,
-                )
 
-                if st.form_submit_button("💾 Save Standing Rule", type="primary", use_container_width=True):
-                    if rule_driver and rule_days:
-                        standing_rules[str(rule_driver).strip().lower()] = {
-                            "display_name": str(rule_driver).strip(),
-                            "days": rule_days,
+            driver_names = (
+                sorted(drivers_df["Driver Name"].dropna().unique().tolist())
+                if drivers_df is not None and not drivers_df.empty
+                else []
+            )
+            rule_driver = (
+                st.selectbox("Select Team Member", options=driver_names, key="rule_driver_sel")
+                if driver_names
+                else st.text_input("Team Member Name", key="rule_driver_txt")
+            )
+
+            rule_shift = st.selectbox(
+                "Rule Shift / Constraint Type",
+                options=[
+                    "Driver",
+                    "OPS-AM",
+                    "OPS-PM",
+                    "Sweeper",
+                    "Helper",
+                    "On-Call",
+                    "Cannot Work",
+                ],
+                key="rule_shift_sel",
+            )
+
+            if rule_shift == "Cannot Work":
+                rule_mode = "Fixed Days"
+                rule_days = st.multiselect(
+                    "Days Team Member CANNOT Work (Blackout Days)",
+                    options=DAY_PREFIXES,
+                    key="rule_blocked_days_sel",
+                )
+                rule_dpw = len(rule_days)
+                lock_only = False
+            else:
+                rule_mode = st.radio(
+                    "Schedule Pattern Type",
+                    options=[
+                        "Weekly Quota (e.g., 2 days/wk)",
+                        "Fixed Days (e.g., Mon, Tue)",
+                    ],
+                    horizontal=True,
+                    key="rule_mode_radio",
+                )
+                if rule_mode.startswith("Fixed Days"):
+                    rule_mode = "Fixed Days"
+                    rule_days = st.multiselect(
+                        "Fixed Working Days",
+                        options=DAY_PREFIXES,
+                        key="rule_fixed_days_sel",
+                    )
+                    rule_dpw = len(rule_days)
+                    lock_only = st.checkbox(
+                        "Lock strictly to fixed days (do not auto-schedule extra days)",
+                        value=False,
+                        key="rule_lock_only_chk",
+                    )
+                else:
+                    rule_mode = "Weekly Quota"
+                    rule_days = []
+                    rule_dpw = st.number_input(
+                        "Days Per Week for This Role",
+                        min_value=1,
+                        max_value=6,
+                        value=2,
+                        step=1,
+                        key="rule_dpw_num",
+                    )
+                    lock_only = False
+
+            if st.button("➕ Add Standing Rule", type="primary", use_container_width=True):
+                clean_member = str(rule_driver).strip()
+                dn_key = clean_member.lower()
+                if not clean_member:
+                    st.error("Select or enter a team member.")
+                elif rule_mode == "Fixed Days" and not rule_days:
+                    st.error("Select at least one day of the week.")
+                else:
+                    existing_entry = standing_rules.get(
+                        dn_key, {"display_name": clean_member, "rules": []}
+                    )
+                    existing_rules = list(existing_entry.get("rules", []))
+
+                    # Prevent duplicate identical Fixed Days / Cannot Work entries on overlapping days
+                    if rule_mode == "Fixed Days":
+                        for r_item in existing_rules:
+                            if r_item.get("mode") == "Fixed Days":
+                                r_item["days"] = [
+                                    d for d in r_item.get("days", []) if d not in rule_days
+                                ]
+                        existing_rules = [
+                            r_item
+                            for r_item in existing_rules
+                            if not (r_item.get("mode") == "Fixed Days" and not r_item.get("days"))
+                        ]
+                    elif rule_mode == "Weekly Quota":
+                        # Update existing quota rule for the same shift if present, otherwise append
+                        existing_rules = [
+                            r_item
+                            for r_item in existing_rules
+                            if not (
+                                r_item.get("mode") == "Weekly Quota"
+                                and r_item.get("shift") == rule_shift
+                            )
+                        ]
+
+                    existing_rules.append(
+                        {
+                            "rule_id": uuid.uuid4().hex[:8],
+                            "mode": rule_mode,
+                            "days": rule_days if rule_mode == "Fixed Days" else [],
+                            "days_per_week": int(rule_dpw),
                             "shift": rule_shift,
-                            "lock_only_fixed_days": lock_only,
+                            "lock_only_fixed_days": bool(lock_only),
                         }
-                        save_standing_schedules_storage(standing_rules)
-                        st.toast(f"Saved standing schedule for {rule_driver}!", icon="🔒")
-                        st.rerun()
-                    else:
-                        st.error("Select a team member and at least one day.")
+                    )
+
+                    standing_rules[dn_key] = {
+                        "display_name": clean_member,
+                        "rules": existing_rules,
+                    }
+                    save_standing_schedules_storage(standing_rules)
+                    log_dispatch_action(
+                        f"Added standing rule for {clean_member}: {rule_shift} ({rule_mode}).",
+                        username=st.session_state.get("user_name"),
+                    )
+                    st.toast(f"Added standing rule for {clean_member}!", icon="🔒")
+                    st.rerun()
 
             if standing_rules:
-                rules_list = [
-                    {
-                        "Team Member": v.get("display_name", k.title()),
-                        "Days": ", ".join(v.get("days", [])),
-                        "Shift": v.get("shift", ""),
-                        "Locked Only": "Yes" if v.get("lock_only_fixed_days", True) else "No",
-                        "_key": k,
-                    }
-                    for k, v in standing_rules.items()
-                ]
-                rules_df = pd.DataFrame(rules_list)
-                st.dataframe(
-                    rules_df[["Team Member", "Days", "Shift", "Locked Only"]],
-                    use_container_width=True,
-                    hide_index=True,
-                )
+                rules_list = []
+                for dn_key, entry in sorted(
+                    standing_rules.items(),
+                    key=lambda kv: kv[1].get("display_name", kv[0]).lower(),
+                ):
+                    disp_name = entry.get("display_name", dn_key.title())
+                    for idx_r, r_item in enumerate(entry.get("rules", [])):
+                        r_id = r_item.get("rule_id", f"r_{idx_r}")
+                        r_shift = r_item.get("shift", "")
+                        r_mode = r_item.get("mode", "Fixed Days")
+                        if r_shift == "Cannot Work":
+                            pattern_desc = f"🚫 Cannot Work: {', '.join(r_item.get('days', []))}"
+                        elif r_mode == "Fixed Days":
+                            lock_tag = " (Locked Only)" if r_item.get("lock_only_fixed_days") else ""
+                            pattern_desc = f"Fixed: {', '.join(r_item.get('days', []))}{lock_tag}"
+                        else:
+                            pattern_desc = f"Quota: {r_item.get('days_per_week', 1)} day(s)/wk"
 
-                del_rule_key = st.selectbox(
-                    "Remove Standing Rule",
-                    options=["Select..."] + [r["_key"] for r in rules_list],
-                    format_func=lambda k: standing_rules[k].get("display_name", k) if k in standing_rules else k,
-                )
-                if del_rule_key != "Select..." and st.button("🗑️ Delete Selected Rule"):
-                    standing_rules.pop(del_rule_key, None)
-                    save_standing_schedules_storage(standing_rules)
-                    st.toast("Standing rule removed.", icon="🗑️")
-                    st.rerun()
+                        rules_list.append(
+                            {
+                                "Team Member": disp_name,
+                                "Role / Constraint": r_shift,
+                                "Rule Pattern": pattern_desc,
+                                "_dn_key": dn_key,
+                                "_rule_id": r_id,
+                                "_del_label": f"{disp_name} — {r_shift} ({pattern_desc})",
+                            }
+                        )
+
+                if rules_list:
+                    rules_df = pd.DataFrame(rules_list)
+                    st.dataframe(
+                        rules_df[["Team Member", "Role / Constraint", "Rule Pattern"]],
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+
+                    del_options = ["Select rule to delete..."] + [
+                        r["_del_label"] for r in rules_list
+                    ]
+                    del_choice = st.selectbox(
+                        "Remove Individual Standing Rule",
+                        options=del_options,
+                        key="del_standing_rule_sel",
+                    )
+                    if del_choice != "Select rule to delete..." and st.button(
+                        "🗑️ Delete Selected Rule", use_container_width=True
+                    ):
+                        target_meta = next(
+                            (r for r in rules_list if r["_del_label"] == del_choice), None
+                        )
+                        if target_meta:
+                            t_dn = target_meta["_dn_key"]
+                            t_rid = target_meta["_rule_id"]
+                            if t_dn in standing_rules:
+                                remaining_rules = [
+                                    r_item
+                                    for idx_r, r_item in enumerate(
+                                        standing_rules[t_dn].get("rules", [])
+                                    )
+                                    if r_item.get("rule_id", f"r_{idx_r}") != t_rid
+                                ]
+                                if remaining_rules:
+                                    standing_rules[t_dn]["rules"] = remaining_rules
+                                else:
+                                    standing_rules.pop(t_dn, None)
+                                save_standing_schedules_storage(standing_rules)
+                                st.toast("Standing rule removed.", icon="🗑️")
+                                st.rerun()
