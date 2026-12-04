@@ -5,6 +5,8 @@ import pandas as pd
 import streamlit as st
 from engine import (
     DISCORD_WEBHOOK_URL,
+    get_1730_roster_path,
+    load_1730_roster_from_storage,
     load_local_attendance_log,
     load_local_drivers,
     load_local_schedule,
@@ -12,6 +14,7 @@ from engine import (
     load_standing_schedules_storage,
     load_weekly_targets_storage,
     log_dispatch_action,
+    save_1730_roster_to_storage,
     save_long_range_pto_storage,
     save_standing_schedules_storage,
     save_weekly_schedule_to_storage,
@@ -40,11 +43,16 @@ WAVE_TIME_OPTIONS = [
     for i in range(96)
 ]
 WAVE_ROUTE_COUNT_OPTIONS = list(range(1, 16))
-DEFAULT_WAVE_TIMES = ["10:10 AM", "10:55 AM", "11:00 AM", "11:15 AM"]
+DEFAULT_WAVE_TIMES = ["10:40 AM", "10:55 AM", "11:00 AM", "11:15 AM"]
 
 
 def _get_amazon_week_details(ref_date: datetime.date = None):
-    """Calculates Amazon Sunday-Saturday week year, week number, date list, headers, and range label."""
+    """
+    Calculates Amazon Sunday-Saturday week year, week number, date list, headers, and range label.
+    Amazon counts the partial/opening week containing Jan 1 as Week 1, so the first full
+    Sunday-start week of the year is Week 2 (e.g., Dec 06–12, 2026 = Week 50; Dec 27, 2026–Jan 02, 2027 = Week 53;
+    Jan 03–09, 2027 = Week 1 of 2027).
+    """
     if ref_date is None:
         ref_date = datetime.date.today()
     elif isinstance(ref_date, pd.Timestamp):
@@ -60,15 +68,19 @@ def _get_amazon_week_details(ref_date: datetime.date = None):
     first_sunday = year_start + datetime.timedelta(days=first_sun_offset)
 
     if week_start < first_sunday:
+        # Partial week straddling Dec 31 / Jan 1 belongs to prior year's final week
         prev_year = amazon_year - 1
         prev_year_start = datetime.date(prev_year, 1, 1)
         prev_first_sun = prev_year_start + datetime.timedelta(
             days=(6 - prev_year_start.weekday()) % 7
         )
         amazon_year = prev_year
-        week_num = ((week_start - prev_first_sun).days // 7) + 1
+        prev_base = 1 if prev_year_start.weekday() == 6 else 2
+        week_num = ((week_start - prev_first_sun).days // 7) + prev_base
     else:
-        week_num = ((week_start - first_sunday).days // 7) + 1
+        # If Jan 1 is Sunday, first_sunday is Week 1; otherwise Jan 1's partial week is Week 1 and first_sunday is Week 2
+        base_week = 1 if year_start.weekday() == 6 else 2
+        week_num = ((week_start - first_sunday).days // 7) + base_week
 
     day_dates = [week_start + datetime.timedelta(days=i) for i in range(7)]
     day_headers = [d.strftime("%a %d %b") for d in day_dates]
@@ -82,10 +94,22 @@ def get_current_amazon_week_info(ref_date: datetime.date = None):
     return amazon_year, week_num
 
 
+def _get_saved_targets_for_week(weekly_targets: dict, yr: int, wk_num: int) -> dict:
+    """Retrieves saved route targets with a one-time fallback to the legacy (wk_num - 1) key."""
+    week_key = f"{yr}_W{wk_num:02d}"
+    if week_key in weekly_targets and isinstance(weekly_targets[week_key], dict):
+        return weekly_targets[week_key]
+    if wk_num > 1:
+        legacy_key = f"{yr}_W{wk_num - 1:02d}"
+        if legacy_key in weekly_targets and isinstance(weekly_targets[legacy_key], dict):
+            return weekly_targets[legacy_key]
+    return {}
+
+
 def _build_default_wave_table(total_routes: int, num_waves: int = 4) -> pd.DataFrame:
     """
     Creates a wave breakdown for `num_waves` (default 4) summing to `total_routes`
-    with default wave times: Wave 1 = 10:10 AM, Wave 2 = 10:55 AM, Wave 3 = 11:00 AM, Wave 4 = 11:15 AM.
+    with default wave times: Wave 1 = 10:40 AM, Wave 2 = 10:55 AM, Wave 3 = 11:00 AM, Wave 4 = 11:15 AM.
     """
     total_routes = max(1, int(total_routes))
     num_waves = max(1, int(num_waves))
@@ -126,7 +150,7 @@ def _build_default_wave_table(total_routes: int, num_waves: int = 4) -> pd.DataF
 def _parse_wave_config_df(wave_cfg_df: pd.DataFrame):
     """
     Parses the editable Wave Configuration table and returns:
-      - wave_specs: list of dicts [{'wave_label': 'Wave 1', 'wave_time': '10:10 AM', 'show_time': '9:40 AM', 'routes': 10}, ...]
+      - wave_specs: list of dicts [{'wave_label': 'Wave 1', 'wave_time': '10:40 AM', 'show_time': '10:10 AM', 'routes': 10}, ...]
       - wave_to_show: dict mapping wave_time -> show_time (30 minutes prior)
       - total_allocated_routes: int sum of wave routes
     """
@@ -173,12 +197,12 @@ def _parse_wave_config_df(wave_cfg_df: pd.DataFrame):
         wave_specs = [
             {
                 "wave_label": "Wave 1",
-                "wave_time": "10:10 AM",
-                "show_time": "9:40 AM",
+                "wave_time": "10:40 AM",
+                "show_time": "10:10 AM",
                 "routes": 1,
             }
         ]
-        wave_to_show = {"10:10 AM": "9:40 AM"}
+        wave_to_show = {"10:40 AM": "10:10 AM"}
 
     return wave_specs, wave_to_show, total_allocated_routes
 
@@ -383,6 +407,34 @@ def _compute_1730_roster_plan(
     ]
 
 
+def _sync_1730_plan_rows(plan_df: pd.DataFrame, wave_specs: list, wave_to_show: dict) -> pd.DataFrame:
+    """
+    Ensures Show Time (-30m) always matches each row's Proposed Shift and Wave Time:
+      - Sweepers & Helpers -> Wave 1 Time & Wave 1 Show Time
+      - Drivers            -> Selected Wave Time & (Wave Time - 30 min)
+      - On-Call / Off      -> Blank Wave & Show Time
+    """
+    first_wave_time = wave_specs[0]["wave_time"] if wave_specs else "10:40 AM"
+    first_wave_show = wave_specs[0]["show_time"] if wave_specs else "10:10 AM"
+
+    synced = plan_df.copy()
+    for idx_p, r_p in synced.iterrows():
+        sh_code = str(r_p.get("Proposed Shift", "")).strip()
+        w_val = str(r_p.get("Wave Time", "")).strip()
+        if sh_code in ["Sweeper", "Helper"]:
+            synced.at[idx_p, "Wave Time"] = first_wave_time
+            synced.at[idx_p, "Show Time"] = first_wave_show
+        elif sh_code == "Driver":
+            if not w_val or w_val not in wave_to_show:
+                w_val = first_wave_time
+                synced.at[idx_p, "Wave Time"] = w_val
+            synced.at[idx_p, "Show Time"] = wave_to_show[w_val]
+        else:
+            synced.at[idx_p, "Wave Time"] = ""
+            synced.at[idx_p, "Show Time"] = ""
+    return synced
+
+
 def _build_1730_discord_notice(
     plan_df: pd.DataFrame, target_day_label: str, wave_specs: list, wave_to_show: dict
 ) -> str:
@@ -391,8 +443,8 @@ def _build_1730_discord_notice(
     Tags @everyone, omits headcounts, and shows all Sweepers and Helpers as regular
     Drivers on Wave 1's showtime so only dispatch sees their internal designation.
     """
-    first_wave_time = wave_specs[0]["wave_time"] if wave_specs else "10:10 AM"
-    first_wave_show = wave_specs[0]["show_time"] if wave_specs else "9:40 AM"
+    first_wave_time = wave_specs[0]["wave_time"] if wave_specs else "10:40 AM"
+    first_wave_show = wave_specs[0]["show_time"] if wave_specs else "10:10 AM"
 
     # Merge Driver, Sweeper, and Helper into the public driver list; place Sweepers/Helpers in Wave 1
     active_drivers_df = plan_df[
@@ -556,7 +608,7 @@ def render_scheduler_tab():
 
         # Expected Daily Route Targets
         with st.expander("🎯 Expected Daily Route Targets (1-Week Forecast)", expanded=False):
-            saved_wk_targets = weekly_targets.get(week_key, {})
+            saved_wk_targets = _get_saved_targets_for_week(weekly_targets, yr, wk_num)
             t_cols = st.columns(7)
             new_targets = {}
             for i, dh in enumerate(day_headers):
@@ -580,7 +632,7 @@ def render_scheduler_tab():
                 st.toast("Weekly route targets saved!", icon="🎯")
                 st.rerun()
 
-        saved_wk_targets = weekly_targets.get(week_key, {})
+        saved_wk_targets = _get_saved_targets_for_week(weekly_targets, yr, wk_num)
         expected_routes_dict = {
             dh: int(
                 saved_wk_targets.get(
@@ -668,9 +720,10 @@ def render_scheduler_tab():
             ):
                 st.caption(
                     "Enter tomorrow's 17:30 finalized route count and number of waves (default 4 waves:"
-                    " 10:10 AM, 10:55 AM, 11:00 AM, 11:15 AM). Show Times automatically calculate"
+                    " 10:40 AM, 10:55 AM, 11:00 AM, 11:15 AM). Show Times automatically calculate"
                     " 30 minutes prior to each wave, Sweepers (+10%) and Helpers match Wave 1's show time"
                     " (and post as Wave 1 Drivers on Discord), and On-Call is capped at +10%."
+                    " Changes auto-save to a standalone 17:30 roster file without altering the weekly schedule."
                 )
                 tomorrow_dt = datetime.date.today() + datetime.timedelta(days=1)
                 default_day_idx = 0
@@ -687,6 +740,9 @@ def render_scheduler_tab():
                         index=default_day_idx,
                         key=f"cut_day_{week_key}",
                     )
+                    target_day_idx = day_headers.index(target_dh)
+                    target_date_iso = day_dates[target_day_idx].strftime("%Y-%m-%d")
+
                     default_rt_cnt = int(
                         expected_routes_dict.get(target_dh, DEFAULT_EXPECTED_ROUTES)
                     )
@@ -728,7 +784,7 @@ def render_scheduler_tab():
                             "Wave Time": st.column_config.SelectboxColumn(
                                 "Amazon Wave Time",
                                 options=WAVE_TIME_OPTIONS,
-                                default="10:10 AM",
+                                default="10:40 AM",
                                 required=True,
                                 width="medium",
                             ),
@@ -774,33 +830,72 @@ def render_scheduler_tab():
                     f"**Wave Breakdown:** {wave_summary_str}"
                 )
 
-                plan_df = _compute_1730_roster_plan(
-                    week_sched_df=week_sched_df,
-                    target_day_header=target_dh,
-                    day_headers=day_headers,
-                    wave_specs=wave_specs,
-                    wave_to_show=wave_to_show,
-                    confirmed_routes=soft_routes,
-                    drivers_df=drivers_df,
-                    standing_rules=standing_rules,
-                    att_penalties=att_penalties,
+                # Stateful 17:30 Plan management (supports wave reassignment + standalone auto-save)
+                plan_state_key = f"plan_1730_df_{target_date_iso}"
+                plan_sig_key = f"plan_1730_sig_{target_date_iso}"
+                wave_cfg_sig = tuple((w["wave_time"], w["routes"]) for w in wave_specs)
+                pool_sig = tuple(
+                    (str(r.get("Driver Name", "")).strip(), str(r.get(target_dh, "")).strip())
+                    for _, r in week_sched_df.iterrows()
+                    if str(r.get(target_dh, "")).strip() in ["Driver", "Sweeper", "Helper", "On-Call"]
                 )
+                current_plan_sig = (soft_routes, wave_cfg_sig, pool_sig)
 
-                if not plan_df.empty:
+                ctrl_c1, ctrl_c2 = st.columns([3, 1])
+                with ctrl_c2:
+                    reset_1730_btn = st.button(
+                        "🔄 Recompute Order of Merit",
+                        use_container_width=True,
+                        key=f"reset_1730_{target_date_iso}",
+                    )
+
+                if (
+                    reset_1730_btn
+                    or plan_state_key not in st.session_state
+                    or st.session_state.get(plan_sig_key) != current_plan_sig
+                ):
+                    computed_df = _compute_1730_roster_plan(
+                        week_sched_df=week_sched_df,
+                        target_day_header=target_dh,
+                        day_headers=day_headers,
+                        wave_specs=wave_specs,
+                        wave_to_show=wave_to_show,
+                        confirmed_routes=soft_routes,
+                        drivers_df=drivers_df,
+                        standing_rules=standing_rules,
+                        att_penalties=att_penalties,
+                    )
+                    if not computed_df.empty:
+                        computed_df = _sync_1730_plan_rows(computed_df, wave_specs, wave_to_show)
+                        save_1730_roster_to_storage(computed_df, target_date_iso)
+                    st.session_state[plan_state_key] = computed_df
+                    st.session_state[plan_sig_key] = current_plan_sig
+                    if reset_1730_btn:
+                        st.toast(f"Recomputed & saved 17:30 roster for {target_dh}!", icon="🔄")
+
+                base_plan_df = st.session_state.get(plan_state_key, pd.DataFrame())
+
+                if not base_plan_df.empty:
+                    with ctrl_c1:
+                        st.caption(
+                            f"💾 Auto-saved standalone 17:30 document: `{get_1730_roster_path(target_date_iso)}`"
+                            " (Weekly schedule grid is never overwritten)."
+                        )
+
                     m1, m2, m3, m4, m5, m6 = st.columns(6)
-                    m1.metric("Scheduled Pool", len(plan_df))
-                    m2.metric("Drivers", int((plan_df["Proposed Shift"] == "Driver").sum()))
-                    m3.metric("Sweepers (+10%)", int((plan_df["Proposed Shift"] == "Sweeper").sum()))
-                    m4.metric("Helpers", int((plan_df["Proposed Shift"] == "Helper").sum()))
-                    m5.metric("On-Call Cap (+10%)", int((plan_df["Proposed Shift"] == "On-Call").sum()))
-                    m6.metric("Released / Off", int((plan_df["Proposed Shift"] == "Off").sum()))
+                    m1.metric("Scheduled Pool", len(base_plan_df))
+                    m2.metric("Drivers", int((base_plan_df["Proposed Shift"] == "Driver").sum()))
+                    m3.metric("Sweepers (+10%)", int((base_plan_df["Proposed Shift"] == "Sweeper").sum()))
+                    m4.metric("Helpers", int((base_plan_df["Proposed Shift"] == "Helper").sum()))
+                    m5.metric("On-Call Cap (+10%)", int((base_plan_df["Proposed Shift"] == "On-Call").sum()))
+                    m6.metric("Released / Off", int((base_plan_df["Proposed Shift"] == "Off").sum()))
 
                     wave_cfg_hash = hashlib.md5(
                         str([(w["wave_time"], w["routes"]) for w in wave_specs]).encode("utf-8")
                     ).hexdigest()[:8]
 
                     edited_plan = st.data_editor(
-                        plan_df,
+                        base_plan_df,
                         column_config={
                             "Rank": st.column_config.NumberColumn("Rank", disabled=True, width="small"),
                             "Driver Name": st.column_config.TextColumn("Driver Name", disabled=True, width="medium"),
@@ -831,22 +926,32 @@ def render_scheduler_tab():
                         key=f"plan_editor_{week_key}_{target_dh}_{soft_routes}_{wave_cfg_hash}",
                     )
 
-                    # Sync Show Time: Sweepers & Helpers always get Wave 1 showtime; Drivers get Wave - 30 min
-                    synced_plan = edited_plan.copy()
-                    for idx_p, r_p in synced_plan.iterrows():
-                        sh_code = str(r_p.get("Proposed Shift", "")).strip()
-                        w_val = str(r_p.get("Wave Time", "")).strip()
-                        if sh_code in ["Sweeper", "Helper"]:
-                            synced_plan.at[idx_p, "Wave Time"] = first_wave_time
-                            synced_plan.at[idx_p, "Show Time"] = first_wave_show
-                        elif sh_code == "Driver":
-                            if not w_val or w_val not in wave_to_show:
-                                w_val = first_wave_time
-                                synced_plan.at[idx_p, "Wave Time"] = w_val
-                            synced_plan.at[idx_p, "Show Time"] = wave_to_show[w_val]
-                        else:
-                            synced_plan.at[idx_p, "Wave Time"] = ""
-                            synced_plan.at[idx_p, "Show Time"] = ""
+                    # Sync Show Times after any manual shift or wave reassignment, and auto-save standalone file
+                    synced_plan = _sync_1730_plan_rows(edited_plan, wave_specs, wave_to_show)
+                    if not synced_plan.equals(base_plan_df):
+                        st.session_state[plan_state_key] = synced_plan
+                        save_1730_roster_to_storage(synced_plan, target_date_iso)
+                        st.rerun()
+
+                    # Per-wave over/under capacity warning check (Drivers assigned vs. configured routes)
+                    assigned_drivers_only = synced_plan[synced_plan["Proposed Shift"] == "Driver"]
+                    wave_imbalances = []
+                    for ws in wave_specs:
+                        w_time = ws["wave_time"]
+                        w_lbl = ws["wave_label"]
+                        target_cnt = int(ws["routes"])
+                        actual_cnt = int((assigned_drivers_only["Wave Time"] == w_time).sum())
+                        diff = actual_cnt - target_cnt
+                        if diff != 0:
+                            wave_imbalances.append(
+                                f"**{w_lbl} ({w_time})**: **{actual_cnt} / {target_cnt}** drivers ({diff:+d})"
+                            )
+
+                    if wave_imbalances:
+                        st.warning(
+                            "⚠️ **Wave Capacity Alert — Over/Under Configured Route Count:** "
+                            + " | ".join(wave_imbalances)
+                        )
 
                     # Persistent Discord Webhook input & save block
                     wh_c1, wh_c2 = st.columns([3.5, 1])
@@ -871,37 +976,24 @@ def render_scheduler_tab():
                             save_weekly_targets_storage(weekly_targets)
                             st.toast("17:30 Discord webhook saved!", icon="💾")
 
-                    b_apply, b_discord = st.columns(2)
-                    with b_apply:
+                    b_save_doc, b_discord = st.columns(2)
+                    with b_save_doc:
                         if st.button(
-                            f"✅ Apply 17:30 Roster Changes to {target_dh}",
+                            f"💾 Save Standalone 17:30 Roster ({target_date_iso})",
                             type="primary",
                             use_container_width=True,
-                            key=f"apply_1730_{week_key}",
+                            key=f"save_1730_doc_{week_key}",
                         ):
-                            updated_sched = week_sched_df.copy()
-                            assign_map = dict(
-                                zip(
-                                    synced_plan["Driver Name"].astype(str).str.strip().str.lower(),
-                                    synced_plan["Proposed Shift"].astype(str).str.strip(),
-                                )
-                            )
-                            for r_i, r_row in updated_sched.iterrows():
-                                nm_l = str(r_row["Driver Name"]).strip().lower()
-                                if nm_l in assign_map:
-                                    updated_sched.at[r_i, target_dh] = assign_map[nm_l]
-
-                            save_cols = ["Driver Name"] + day_headers
-                            save_weekly_schedule_to_storage(
-                                updated_sched[save_cols], year=yr, week_num=wk_num
-                            )
+                            save_1730_roster_to_storage(synced_plan, target_date_iso)
                             log_dispatch_action(
-                                f"Applied 17:30 route reduction for {target_dh} ({week_key}):"
+                                f"Saved standalone 17:30 roster for {target_dh} ({target_date_iso}):"
                                 f" {soft_routes} routes across {len(wave_specs)} waves, {sweeper_target} sweepers, {oncall_target} on-call cap.",
                                 username=st.session_state.get("user_name"),
                             )
-                            st.toast(f"17:30 roster applied to {target_dh}!", icon="✅")
-                            st.rerun()
+                            st.toast(
+                                f"Saved standalone 17:30 roster to {get_1730_roster_path(target_date_iso)}!",
+                                icon="💾",
+                            )
 
                     discord_1730_msg = _build_1730_discord_notice(
                         synced_plan, target_dh, wave_specs, wave_to_show
@@ -926,6 +1018,7 @@ def render_scheduler_tab():
                                     weekly_targets[WEBHOOK_STORAGE_KEY] = active_wh
                                     save_weekly_targets_storage(weekly_targets)
 
+                                save_1730_roster_to_storage(synced_plan, target_date_iso)
                                 final_msg_to_post = st.session_state.get(
                                     f"txt_1730_{week_key}_{msg_hash}", discord_1730_msg
                                 )
@@ -1043,7 +1136,7 @@ def render_scheduler_tab():
                     standing_rules_dict=standing_rules,
                 )
                 save_weekly_schedule_to_storage(auto_df, year=yr, week_num=wk_num)
-                st.toast("Auto-generated weekly schedule!", icon="⚡")
+                st.toast("Auto-generated weekly schedule (+20% Driver buffer)!", icon="⚡")
                 st.rerun()
         with act2:
             if st.button("🧹 Clear Non-PTO Shifts", use_container_width=True):
