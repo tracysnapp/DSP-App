@@ -1350,8 +1350,9 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
                         " available unassigned phones."
                     )
                     for idx, row in st.session_state["current_roster"].iterrows():
-                        rt_code = row.get("Route", "N/A")
-                        drv_name = row.get("Driver", "Unassigned")
+                        rt_code = str(row.get("Route", "N/A")).strip() or "N/A"
+                        van_bmp = str(row.get("Van Bumper", "Unassigned")).strip() or "Unassigned"
+                        drv_name = str(row.get("Driver", "Unassigned")).strip() or "Unassigned"
                         curr_phone = str(row.get("Phone ID", "")).strip()
 
                         row_phone_options = [""]
@@ -1367,8 +1368,10 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
                             else 0
                         )
 
-                        p_col1, p_col2, p_col3 = st.columns([2, 2, 1])
-                        p_col1.markdown(f"**Route:** {rt_code} | **Driver:** {drv_name}")
+                        p_col1, p_col2, p_col3 = st.columns([2.5, 2, 0.5])
+                        p_col1.markdown(
+                            f"**Route:** {rt_code} | **Van:** {van_bmp} | **Driver:** {drv_name}"
+                        )
 
                         selected_new_phone = p_col2.selectbox(
                             f"Phone for {rt_code}",
