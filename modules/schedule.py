@@ -627,14 +627,16 @@ def auto_generate_pattern_weekly_schedule(
     attendance_log_df=None,
 ):
     """
-    Two-pass, role-aware, demand-balanced auto-scheduler with Standing Schedule Locks
+    Two-pass, demand-balanced auto-scheduler with Standing Schedule Locks
     and 30-day Attendance Reliability weighting:
     - Step 0: Applies Standing / Fixed Weekly Schedule rules first (and locks anyone with
       `lock_only_fixed_days=True` so they are never scheduled outside their fixed days).
     - Pass 1: Ensures every remaining available team member receives at least `min_shifts_per_driver`
       (2 shifts/week) in reliability-adjusted scorecard-rank order.
     - Pass 2: Tops up drivers in reliability-adjusted scorecard-rank order up to
-      `target_shifts_per_driver` (4 shifts/week) within daily +15% buffered targets.
+      `target_shifts_per_driver` (4 shifts/week) within daily +20% overstrength targets.
+    - Rosters Drivers only (plus fixed OPS standing rules); Sweeper and Helper designations
+      are strictly assigned nightly via the 17:30 Order of Merit.
     """
     if schedule_df is None or schedule_df.empty:
         return schedule_df
@@ -720,9 +722,10 @@ def auto_generate_pattern_weekly_schedule(
     front_half_indices = [0, 1, 2, 3]  # Sun, Mon, Tue, Wed
     back_half_indices = [3, 4, 5, 6]  # Wed, Thu, Fri, Sat
 
+    # Roster 20% overstrength from daily target to account for sweepers, helpers, and call-outs
     buffered_targets = {
         dh: (
-            int(math.ceil(expected_routes_dict.get(dh, 0) * 1.15))
+            int(math.ceil(expected_routes_dict.get(dh, 0) * 1.20))
             if expected_routes_dict.get(dh, 0) > 0
             else 0
         )
@@ -801,7 +804,6 @@ def auto_generate_pattern_weekly_schedule(
                 if existing_val != "" and existing_val.lower() not in ["none", "nan"]:
                     continue
 
-                base_target = expected_routes_dict.get(dh, 0)
                 buf_target = buffered_targets[dh]
                 if buf_target <= 0:
                     continue
@@ -824,13 +826,9 @@ def auto_generate_pattern_weekly_schedule(
                     am_count = len(df[df[dh] == "OPS-AM"])
                     pm_count = len(df[df[dh] == "OPS-PM"])
                     shift_label = "OPS-AM" if am_count <= pm_count else "OPS-PM"
-                elif "sweeper" in driver_role:
-                    shift_label = "Sweeper"
                 else:
-                    active_drivers_today = len(df[df[dh] == "Driver"])
-                    shift_label = (
-                        "Driver" if active_drivers_today < base_target else "Sweeper"
-                    )
+                    # Weekly auto-scheduler only rosters Drivers; Sweepers/Helpers are assigned at 17:30
+                    shift_label = "Driver"
 
                 df.at[idx, dh] = shift_label
                 current_shifts += 1
