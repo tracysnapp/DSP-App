@@ -15,6 +15,145 @@ try:
 except ImportError:
     REPORTLAB_AVAILABLE = False
 
+DAY_ORDER = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+FRONT_HALF_INDICES = [0, 1, 2, 3]  # Sun, Mon, Tue, Wed
+BACK_HALF_INDICES = [3, 4, 5, 6]  # Wed, Thu, Fri, Sat
+
+
+def normalize_standing_rules(standing_rules_dict):
+    """
+    Normalizes standing rules so each driver key maps to:
+      {
+        "display_name": str,
+        "rules": [
+          {
+            "rule_id": str,
+            "mode": "Fixed Days" | "Weekly Quota",
+            "days": ["Sun", ...],
+            "days_per_week": int,
+            "shift": "Driver" | "Sweeper" | "Helper" | "OPS-AM" | "OPS-PM" | "On-Call" | "Cannot Work",
+            "lock_only_fixed_days": bool,
+          },
+          ...
+        ]
+      }
+    Fully backwards-compatible with legacy single-rule dicts.
+    """
+    if not standing_rules_dict or not isinstance(standing_rules_dict, dict):
+        return {}
+
+    normalized = {}
+    for raw_key, val in standing_rules_dict.items():
+        if not isinstance(val, dict):
+            continue
+        dn_key = str(raw_key).strip().lower()
+        if not dn_key:
+            continue
+
+        disp_name = str(val.get("display_name", raw_key)).strip()
+        raw_rules = val.get("rules")
+
+        if isinstance(raw_rules, list):
+            clean_rules = []
+            for idx, r in enumerate(raw_rules):
+                if not isinstance(r, dict):
+                    continue
+                shift = str(r.get("shift", "")).strip()
+                if not shift:
+                    continue
+                mode = str(r.get("mode", "")).strip()
+                days = [str(d).strip() for d in r.get("days", []) if str(d).strip() in DAY_ORDER]
+                try:
+                    dpw = int(r.get("days_per_week", 0))
+                except Exception:
+                    dpw = 0
+
+                if not mode:
+                    mode = "Fixed Days" if days else "Weekly Quota"
+
+                if mode == "Fixed Days" and not days:
+                    continue
+                if mode == "Weekly Quota" and dpw <= 0:
+                    continue
+
+                clean_rules.append(
+                    {
+                        "rule_id": str(r.get("rule_id") or f"r_{idx}"),
+                        "mode": mode,
+                        "days": days if mode == "Fixed Days" else [],
+                        "days_per_week": dpw if mode == "Weekly Quota" else len(days),
+                        "shift": shift,
+                        "lock_only_fixed_days": bool(r.get("lock_only_fixed_days", False)),
+                    }
+                )
+            if clean_rules:
+                normalized[dn_key] = {
+                    "display_name": disp_name,
+                    "rules": clean_rules,
+                }
+        else:
+            # Legacy single-rule format migration
+            days = [str(d).strip() for d in val.get("days", []) if str(d).strip() in DAY_ORDER]
+            shift = str(val.get("shift", "")).strip()
+            if days and shift:
+                normalized[dn_key] = {
+                    "display_name": disp_name,
+                    "rules": [
+                        {
+                            "rule_id": "legacy_0",
+                            "mode": "Fixed Days",
+                            "days": days,
+                            "days_per_week": len(days),
+                            "shift": shift,
+                            "lock_only_fixed_days": bool(val.get("lock_only_fixed_days", True)),
+                        }
+                    ],
+                }
+
+    return normalized
+
+
+def get_driver_rule_constraints(standing_rules_dict, driver_name):
+    """
+    Returns aggregated constraints for a single driver:
+      - blocked_days: set of day prefixes ('Sun'..'Sat') marked 'Cannot Work'
+      - fixed_shifts: dict {day_prefix: shift_code} for Fixed Days rules
+      - quota_rules: list of {'shift': str, 'days_per_week': int}
+      - lock_only_fixed_days: bool
+      - is_1730_locked_day(day_prefix): helper check
+    """
+    norm = normalize_standing_rules(standing_rules_dict)
+    entry = norm.get(str(driver_name).strip().lower(), {})
+    rules = entry.get("rules", [])
+
+    blocked_days = set()
+    fixed_shifts = {}
+    quota_rules = []
+    lock_only = False
+
+    for r in rules:
+        shift = r.get("shift", "")
+        mode = r.get("mode", "Fixed Days")
+        if shift == "Cannot Work":
+            for d in r.get("days", []):
+                blocked_days.add(d)
+        elif mode == "Fixed Days":
+            for d in r.get("days", []):
+                fixed_shifts[d] = shift
+            if r.get("lock_only_fixed_days", False):
+                lock_only = True
+        elif mode == "Weekly Quota":
+            dpw = int(r.get("days_per_week", 0))
+            if dpw > 0 and shift:
+                quota_rules.append({"shift": shift, "days_per_week": dpw})
+
+    return {
+        "blocked_days": blocked_days,
+        "fixed_shifts": fixed_shifts,
+        "quota_rules": quota_rules,
+        "lock_only_fixed_days": lock_only,
+    }
+
 
 def _find_day_column(columns, day_prefix):
     """Matches either 'Sun' or dated headers like 'Sun 15 Nov'."""
@@ -31,7 +170,7 @@ def apply_standing_schedules_to_df(
     schedule_df, day_headers, standing_rules_dict, overwrite_existing=False
 ):
     """
-    Applies standing / recurring fixed-day schedule rules to `schedule_df`.
+    Applies Fixed Days standing rules and 'Cannot Work' blackout days to `schedule_df`.
     Never overwrites 'Rqst Off' (Long-Range PTO takes precedence).
     """
     if (
@@ -42,25 +181,30 @@ def apply_standing_schedules_to_df(
     ):
         return schedule_df
 
+    norm_rules = normalize_standing_rules(standing_rules_dict)
+    if not norm_rules:
+        return schedule_df
+
     df = schedule_df.copy()
     day_prefix_to_header = {}
-    for d_prefix in ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]:
+    for d_prefix in DAY_ORDER:
         matched = _find_day_column(day_headers, d_prefix)
         if matched:
             day_prefix_to_header[d_prefix] = matched
 
     for idx, row in df.iterrows():
         dn_lower = str(row.get("Driver Name", "")).strip().lower()
-        rule = standing_rules_dict.get(dn_lower)
-        if not rule:
+        if dn_lower not in norm_rules:
             continue
 
-        fixed_days = rule.get("days", [])
-        fixed_shift = str(rule.get("shift", "")).strip()
-        if not fixed_days or not fixed_shift:
-            continue
+        constraints = get_driver_rule_constraints(norm_rules, dn_lower)
+        blocked_days = constraints["blocked_days"]
+        fixed_shifts = constraints["fixed_shifts"]
 
-        for d_prefix in fixed_days:
+        # 1. Apply Fixed Working Days (skip any day marked Cannot Work)
+        for d_prefix, fixed_shift in fixed_shifts.items():
+            if d_prefix in blocked_days:
+                continue
             dh = day_prefix_to_header.get(d_prefix)
             if not dh or dh not in df.columns:
                 continue
@@ -69,6 +213,17 @@ def apply_standing_schedules_to_df(
                 continue
             if overwrite_existing or curr_val in ["", "None", "nan", "NaN"]:
                 df.at[idx, dh] = fixed_shift
+
+        # 2. Enforce 'Cannot Work' blackout days as 'Off' (unless already 'Rqst Off')
+        for d_prefix in blocked_days:
+            dh = day_prefix_to_header.get(d_prefix)
+            if not dh or dh not in df.columns:
+                continue
+            curr_val = str(df.at[idx, dh]).strip()
+            if curr_val == "Rqst Off":
+                continue
+            if overwrite_existing or curr_val in ["", "None", "nan", "NaN", "Off"]:
+                df.at[idx, dh] = "Off"
 
     return df
 
@@ -123,9 +278,8 @@ def generate_discord_schedule(schedule_df, week_str="18-Oct to 24-Oct"):
             df["Last Name"] = "Driver"
             df["First Name"] = ""
 
-    days_order = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
     day_col_map = {}
-    for d in days_order:
+    for d in DAY_ORDER:
         matched = _find_day_column(df.columns, d)
         if matched:
             day_col_map[d] = matched
@@ -149,7 +303,7 @@ def generate_discord_schedule(schedule_df, week_str="18-Oct to 24-Oct"):
             return "RqstOff"
         return ""
 
-    for d in days_order:
+    for d in DAY_ORDER:
         src_col = day_col_map[d]
         df[d] = df[src_col].apply(clean_shift)
 
@@ -226,9 +380,8 @@ def generate_schedule_pdf(
             ascending=True,
         ).reset_index(drop=True)
 
-    days_order = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
     col_map = {}
-    for i, d_prefix in enumerate(days_order):
+    for i, d_prefix in enumerate(DAY_ORDER):
         if i < len(day_headers) and day_headers[i] in df.columns:
             col_map[d_prefix] = day_headers[i]
         else:
@@ -259,7 +412,7 @@ def generate_schedule_pdf(
             continue
         day_cells = []
         active_days = 0
-        for d_prefix in days_order:
+        for d_prefix in DAY_ORDER:
             src_col = col_map.get(d_prefix)
             cell_txt = format_pdf_cell(row.get(src_col, "")) if src_col else ""
             if cell_txt != "" and cell_txt != "On-Call":
@@ -282,7 +435,7 @@ def generate_schedule_pdf(
         today = datetime.date.today()
         date_range_str = today.strftime("%b %d, %Y")
         week_start_iso = today.strftime("%Y-%m-%d")
-        col_headers = ["Team member"] + days_order + ["Days"]
+        col_headers = ["Team member"] + DAY_ORDER + ["Days"]
 
     generated_str = datetime.date.today().strftime("%m/%d/%Y")
     rev_text = (
@@ -538,9 +691,8 @@ def _get_trailing_work_streak(driver_name_lower, prev_week_df, work_shifts):
         return 0
 
     row = match.iloc[0]
-    days_order = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
     streak = 0
-    for d in reversed(days_order):
+    for d in reversed(DAY_ORDER):
         col = _find_day_column(prev_week_df.columns, d)
         if not col:
             break
@@ -613,6 +765,39 @@ def _compute_attendance_penalty_map(attendance_log_df=None):
     return penalties
 
 
+def _ordered_candidate_day_indices(df, day_headers, buffered_targets, work_shifts, driver_pref, allow_overflow):
+    """Returns day indices ordered by driver shift preference and remaining daily capacity."""
+    if "Front" in driver_pref:
+        fallback_days = sorted(
+            [i for i in range(len(day_headers)) if i not in FRONT_HALF_INDICES],
+            key=lambda i: (
+                buffered_targets[day_headers[i]]
+                - len(df[df[day_headers[i]].isin(work_shifts)])
+            ),
+            reverse=True,
+        )
+        return list(FRONT_HALF_INDICES) + (fallback_days if allow_overflow else [])
+    elif "Back" in driver_pref:
+        fallback_days = sorted(
+            [i for i in range(len(day_headers)) if i not in BACK_HALF_INDICES],
+            key=lambda i: (
+                buffered_targets[day_headers[i]]
+                - len(df[df[day_headers[i]].isin(work_shifts)])
+            ),
+            reverse=True,
+        )
+        return list(BACK_HALF_INDICES) + (fallback_days if allow_overflow else [])
+    else:
+        return sorted(
+            range(len(day_headers)),
+            key=lambda i: (
+                buffered_targets[day_headers[i]]
+                - len(df[df[day_headers[i]].isin(work_shifts)])
+            ),
+            reverse=True,
+        )
+
+
 def auto_generate_pattern_weekly_schedule(
     schedule_df,
     day_headers,
@@ -627,16 +812,14 @@ def auto_generate_pattern_weekly_schedule(
     attendance_log_df=None,
 ):
     """
-    Two-pass, demand-balanced auto-scheduler with Standing Schedule Locks
-    and 30-day Attendance Reliability weighting:
-    - Step 0: Applies Standing / Fixed Weekly Schedule rules first (and locks anyone with
-      `lock_only_fixed_days=True` so they are never scheduled outside their fixed days).
-    - Pass 1: Ensures every remaining available team member receives at least `min_shifts_per_driver`
+    Demand-balanced auto-scheduler supporting multiple standing rules per driver:
+    - Step 0: Applies Fixed Days standing rules and enforces 'Cannot Work' blackout days ('Off').
+    - Step 0b: Fulfills Weekly Quota standing rules (e.g., 2 days OPS-AM + 2 days Driver)
+      respecting 'Cannot Work' days, 'Rqst Off', and max consecutive days.
+    - Pass 1: Ensures every remaining unlocked driver receives at least `min_shifts_per_driver`
       (2 shifts/week) in reliability-adjusted scorecard-rank order.
-    - Pass 2: Tops up drivers in reliability-adjusted scorecard-rank order up to
-      `target_shifts_per_driver` (4 shifts/week) within daily +20% overstrength targets.
-    - Rosters Drivers only (plus fixed OPS standing rules); Sweeper and Helper designations
-      are strictly assigned nightly via the 17:30 Order of Merit.
+    - Pass 2: Tops up unlocked drivers up to `target_shifts_per_driver` (4 shifts/week)
+      within daily +20% overstrength targets.
     """
     if schedule_df is None or schedule_df.empty:
         return schedule_df
@@ -645,6 +828,8 @@ def auto_generate_pattern_weekly_schedule(
     work_shifts = ["Driver", "Sweeper", "Helper", "OPS-AM", "OPS-PM"]
     protected_statuses = ["Rqst Off", "Off", "On-Call"]
 
+    norm_rules = normalize_standing_rules(standing_rules_dict)
+
     if clear_existing_non_pto:
         for idx, row in df.iterrows():
             for dh in day_headers:
@@ -652,20 +837,14 @@ def auto_generate_pattern_weekly_schedule(
                 if val not in protected_statuses:
                     df.at[idx, dh] = ""
 
-    # Step 0: Apply standing / recurring fixed schedules before auto-filling
-    if standing_rules_dict:
+    # Step 0: Apply Fixed Days standing rules and Cannot Work blackout days
+    if norm_rules:
         df = apply_standing_schedules_to_df(
             df,
             day_headers,
-            standing_rules_dict,
+            norm_rules,
             overwrite_existing=clear_existing_non_pto,
         )
-
-    locked_fixed_drivers = set()
-    if standing_rules_dict:
-        for dn_key, rule_cfg in standing_rules_dict.items():
-            if rule_cfg.get("lock_only_fixed_days", True):
-                locked_fixed_drivers.add(dn_key.strip().lower())
 
     pref_map = {}
     score_map = {}
@@ -719,9 +898,6 @@ def auto_generate_pattern_weekly_schedule(
     )
     df = df.sort_values(by="__temp_score", ascending=False).reset_index(drop=True)
 
-    front_half_indices = [0, 1, 2, 3]  # Sun, Mon, Tue, Wed
-    back_half_indices = [3, 4, 5, 6]  # Wed, Thu, Fri, Sat
-
     # Roster 20% overstrength from daily target to account for sweepers, helpers, and call-outs
     buffered_targets = {
         dh: (
@@ -741,12 +917,87 @@ def auto_generate_pattern_weekly_schedule(
         for idx, row in df.iterrows()
     }
 
+    # Step 0b: Fulfill Weekly Quota Standing Rules (e.g. 2 days OPS-AM + 2 days Driver)
+    for idx, row in df.iterrows():
+        d_name = str(row.get("Driver Name", "")).strip().lower()
+        constraints = get_driver_rule_constraints(norm_rules, d_name)
+        quota_rules = constraints["quota_rules"]
+        if not quota_rules:
+            continue
+
+        blocked_days = constraints["blocked_days"]
+        driver_pref = pref_map.get(d_name, "Any").title()
+        trailing_streak = trailing_streaks[idx]
+
+        # Prioritize non-Driver quotas (like OPS-AM/OPS-PM) first, then Driver quotas
+        sorted_quotas = sorted(
+            quota_rules,
+            key=lambda q: 0 if q["shift"] != "Driver" else 1,
+        )
+
+        for q_rule in sorted_quotas:
+            target_shift = q_rule["shift"]
+            needed_count = int(q_rule["days_per_week"])
+
+            already_assigned = sum(
+                1
+                for dh in day_headers
+                if str(df.at[idx, dh]).strip() == target_shift
+            )
+            remaining = needed_count - already_assigned
+            if remaining <= 0:
+                continue
+
+            candidate_indices = _ordered_candidate_day_indices(
+                df, day_headers, buffered_targets, work_shifts, driver_pref, allow_overflow=True
+            )
+
+            for day_idx in candidate_indices:
+                if remaining <= 0:
+                    break
+                dh = day_headers[day_idx]
+                day_prefix = dh.split()[0]
+                if day_prefix in blocked_days:
+                    continue
+
+                existing_val = str(df.at[idx, dh]).strip()
+                if existing_val != "" and existing_val.lower() not in ["none", "nan"]:
+                    continue
+
+                # For Driver shifts, skip days with 0 expected routes
+                if target_shift == "Driver" and buffered_targets[dh] <= 0:
+                    continue
+
+                if _would_exceed_consecutive_limit(
+                    df.loc[idx],
+                    day_headers,
+                    day_idx,
+                    work_shifts,
+                    trailing_prev_streak=trailing_streak,
+                    max_consecutive=max_consecutive_days,
+                ):
+                    continue
+
+                df.at[idx, dh] = target_shift
+                remaining -= 1
+
+    # Determine which drivers have standing rules that cap/lock their weekly schedule
+    strictly_locked_drivers = set()
+    for dn_key in norm_rules:
+        c_info = get_driver_rule_constraints(norm_rules, dn_key)
+        # Locked if user checked "Lock strictly to these fixed days" OR if driver has Weekly Quota rules
+        if c_info["lock_only_fixed_days"] or len(c_info["quota_rules"]) > 0:
+            strictly_locked_drivers.add(dn_key)
+
     def _assign_shifts_up_to_cap(shift_cap, allow_overflow_for_minimum=False):
         for idx, row in df.iterrows():
             d_name = str(row.get("Driver Name", "")).strip().lower()
 
-            if d_name in locked_fixed_drivers:
+            if d_name in strictly_locked_drivers:
                 continue
+
+            constraints = get_driver_rule_constraints(norm_rules, d_name)
+            blocked_days = constraints["blocked_days"]
 
             current_shifts = sum(
                 1
@@ -760,47 +1011,25 @@ def auto_generate_pattern_weekly_schedule(
             driver_role = role_map.get(d_name, "Driver Associate").lower()
             trailing_streak = trailing_streaks[idx]
 
-            if "Front" in driver_pref:
-                fallback_days = sorted(
-                    [i for i in range(len(day_headers)) if i not in front_half_indices],
-                    key=lambda i: (
-                        buffered_targets[day_headers[i]]
-                        - len(df[df[day_headers[i]].isin(work_shifts)])
-                    ),
-                    reverse=True,
-                )
-                candidate_indices = list(front_half_indices) + (
-                    fallback_days if allow_overflow_for_minimum else []
-                )
-            elif "Back" in driver_pref:
-                fallback_days = sorted(
-                    [i for i in range(len(day_headers)) if i not in back_half_indices],
-                    key=lambda i: (
-                        buffered_targets[day_headers[i]]
-                        - len(df[df[day_headers[i]].isin(work_shifts)])
-                    ),
-                    reverse=True,
-                )
-                candidate_indices = list(back_half_indices) + (
-                    fallback_days if allow_overflow_for_minimum else []
-                )
-            else:
-                candidate_indices = sorted(
-                    range(len(day_headers)),
-                    key=lambda i: (
-                        buffered_targets[day_headers[i]]
-                        - len(df[df[day_headers[i]].isin(work_shifts)])
-                    ),
-                    reverse=True,
-                )
+            candidate_indices = _ordered_candidate_day_indices(
+                df,
+                day_headers,
+                buffered_targets,
+                work_shifts,
+                driver_pref,
+                allow_overflow=allow_overflow_for_minimum,
+            )
 
             for day_idx in candidate_indices:
                 if current_shifts >= shift_cap:
                     break
 
                 dh = day_headers[day_idx]
-                existing_val = str(df.at[idx, dh]).strip()
+                day_prefix = dh.split()[0]
+                if day_prefix in blocked_days:
+                    continue
 
+                existing_val = str(df.at[idx, dh]).strip()
                 if existing_val != "" and existing_val.lower() not in ["none", "nan"]:
                     continue
 
@@ -898,9 +1127,8 @@ def calculate_driver_attendance_metrics(schedule_df, attendance_log_df):
                 elif "INCOMPLETE" in itype or "LEFT EARLY" in itype:
                     infractions_by_driver[d]["INCOMPLETE"] += 1
 
-    days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
     day_cols = [
-        c for d in days if (c := _find_day_column(schedule_df.columns, d))
+        c for d in DAY_ORDER if (c := _find_day_column(schedule_df.columns, d))
     ]
 
     for _, row in schedule_df.iterrows():
