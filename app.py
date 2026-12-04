@@ -1,11 +1,8 @@
 import datetime
-import extra_streamlit_components as stx
 import pandas as pd
 import streamlit as st
 from engine import (
     CLOSING_CHECKLIST_PATH,
-    USER_CREDENTIALS,
-    authenticate_user,
     cleanup_old_snapshots,
     list_snapshot_files,
     load_dataframe_auto,
@@ -56,89 +53,11 @@ st.markdown(
 )
 
 # ---------------------------------------------------------
-# PERSISTENT COOKIE & SESSION AUTHENTICATION
+# AUTO-AUTHENTICATE AS ADMIN ON PAGE LOAD
 # ---------------------------------------------------------
-cookie_manager = stx.CookieManager()
-all_cookies = cookie_manager.get_all()
-
-if all_cookies is None:
-    st.stop()
-
-if "authenticated" not in st.session_state:
-    st.session_state["authenticated"] = False
-if "user_role" not in st.session_state:
-    st.session_state["user_role"] = None
-if "user_name" not in st.session_state:
-    st.session_state["user_name"] = None
-
-cookie_user = all_cookies.get("jna_auth_user")
-cookie_role = all_cookies.get("jna_auth_role")
-
-if cookie_user and cookie_role and not st.session_state["authenticated"]:
-    if cookie_user in USER_CREDENTIALS:
-        st.session_state["authenticated"] = True
-        st.session_state["user_role"] = cookie_role
-        st.session_state["user_name"] = USER_CREDENTIALS[cookie_user].get(
-            "name", cookie_user
-        )
-
-# ---------------------------------------------------------
-# LOGIN INTERFACE
-# ---------------------------------------------------------
-if not st.session_state["authenticated"]:
-    st.markdown(
-        "<h1 style='text-align: center;'>🚛 JNA Logistics Operational Command"
-        " Center</h1>",
-        unsafe_allow_html=True,
-    )
-    st.markdown(
-        "<h3 style='text-align: center; color: gray;'>Station DDK6 Operations</h3>",
-        unsafe_allow_html=True,
-    )
-    st.markdown("---")
-
-    col1, col2, col3 = st.columns([1, 2, 1])
-    with col2:
-        st.subheader("🔐 Desk Authentication")
-        with st.form("login_form", clear_on_submit=False):
-            username_input = st.text_input("Username", key="login_user")
-            password_input = st.text_input(
-                "Password", type="password", key="login_pass"
-            )
-            submit_login = st.form_submit_button(
-                "Sign In to Workspace", use_container_width=True, type="primary"
-            )
-
-            if submit_login:
-                auth_success, role, name = authenticate_user(
-                    username_input, password_input
-                )
-                if auth_success:
-                    st.session_state["authenticated"] = True
-                    st.session_state["user_role"] = role
-                    st.session_state["user_name"] = name
-
-                    expires = datetime.datetime.now() + datetime.timedelta(days=7)
-                    cookie_manager.set(
-                        "jna_auth_user",
-                        username_input.strip(),
-                        expires_at=expires,
-                        key="set_user_cookie",
-                    )
-                    cookie_manager.set(
-                        "jna_auth_role",
-                        role,
-                        expires_at=expires,
-                        key="set_role_cookie",
-                    )
-
-                    st.toast(f"Welcome back, {name}!", icon="👋")
-                    st.rerun()
-                else:
-                    st.error(
-                        "Invalid credentials. Please verify username and password."
-                    )
-    st.stop()
+st.session_state["authenticated"] = True
+st.session_state["user_role"] = "Admin"
+st.session_state["user_name"] = "Operations Manager"
 
 # ---------------------------------------------------------
 # MASTER DATA INITIALIZATION & CALLBACKS
@@ -220,41 +139,29 @@ def update_live_roster(
 with st.sidebar:
     st.title("🚛 JNA Command Desk")
     st.caption(
-        f"Logged in as: **{st.session_state.get('user_name', 'User')}**"
-        f" ({st.session_state.get('user_role', 'Role')})"
+        f"Active Session: **{st.session_state.get('user_name', 'Operations Manager')}**"
+        f" ({st.session_state.get('user_role', 'Admin')})"
     )
 
-    sb_col1, sb_col2 = st.columns(2)
-    with sb_col1:
-        if st.button(
-            "🔄 Sync Cloud",
-            use_container_width=True,
-            help="Clear local cache and pull latest files from Cloud Storage.",
-        ):
-            st.cache_data.clear()
-            for key in [
-                "fleet_df",
-                "phones_df",
-                "drivers_df",
-                "scorecards_df",
-                "access_df",
-                "attendance_log_df",
-                "incidents_log_df",
-                "closing_df",
-            ]:
-                st.session_state[key] = None
-            st.toast("Cloud data refreshed!", icon="🔄")
-            st.rerun()
-
-    with sb_col2:
-        if st.button("🚪 Sign Out", type="secondary", use_container_width=True):
-            st.session_state["authenticated"] = False
-            st.session_state["user_role"] = None
-            st.session_state["user_name"] = None
-
-            cookie_manager.delete("jna_auth_user", key="del_user_cookie")
-            cookie_manager.delete("jna_auth_role", key="del_role_cookie")
-            st.rerun()
+    if st.button(
+        "🔄 Sync Cloud",
+        use_container_width=True,
+        help="Clear local cache and pull latest files from Cloud Storage.",
+    ):
+        st.cache_data.clear()
+        for key in [
+            "fleet_df",
+            "phones_df",
+            "drivers_df",
+            "scorecards_df",
+            "access_df",
+            "attendance_log_df",
+            "incidents_log_df",
+            "closing_df",
+        ]:
+            st.session_state[key] = None
+        st.toast("Cloud data refreshed!", icon="🔄")
+        st.rerun()
 
     st.markdown("---")
 
@@ -352,8 +259,7 @@ elif active_view == "👥 Drivers & Attendance":
 elif active_view == "🚚 Rescues Log":
     render_rescues_tab()
 elif active_view == "🔑 Access Codes":
-    user_role = st.session_state.get("user_role", "Dispatcher")
-    render_access_codes_tab(is_admin=(user_role == "Admin"))
+    render_access_codes_tab(is_admin=True)
 elif active_view == "📝 Closing Checklist":
     render_closing_checklist_tab()
 elif active_view == "📅 Scheduling":
