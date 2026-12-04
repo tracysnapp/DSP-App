@@ -31,6 +31,7 @@ CLOSING_CHECKLIST_PATH = os.getenv("CLOSING_CHECKLIST_PATH", "closing_checklist_
 ACCESS_CODES_PATH = os.getenv("ACCESS_CODES_PATH", "access_codes.xlsx")
 MASTER_DRIVERS_PATH = os.getenv("MASTER_DRIVERS_PATH", "master_drivers.xlsx")
 SCHEDULES_DIR = os.getenv("SCHEDULES_DIR", "schedules")
+ROSTERS_1730_DIR = os.getenv("ROSTERS_1730_DIR", "rosters_1730")
 LONG_RANGE_PTO_PATH = os.getenv("LONG_RANGE_PTO_PATH", "long_range_pto.xlsx")
 WEEKLY_TARGETS_PATH = os.getenv("WEEKLY_TARGETS_PATH", "weekly_targets.json")
 STANDING_SCHEDULES_PATH = os.getenv("STANDING_SCHEDULES_PATH", "standing_schedules.json")
@@ -590,6 +591,18 @@ def load_local_schedule(year: int = None, week_num: int = None):
     week_path = get_week_schedule_path(year, week_num)
     df = load_dataframe_auto(week_path)
 
+    # One-time fallback check for schedules saved prior to the +1 Amazon week number fix
+    if df.empty:
+        if int(week_num) > 1:
+            legacy_path = get_week_schedule_path(int(year), int(week_num) - 1)
+            df = load_dataframe_auto(legacy_path)
+        elif int(week_num) == 1:
+            for prev_wk in (53, 52):
+                legacy_path = get_week_schedule_path(int(year) - 1, prev_wk)
+                df = load_dataframe_auto(legacy_path)
+                if not df.empty:
+                    break
+
     if not df.empty:
         try:
             if "Driver Name" in df.columns:
@@ -619,6 +632,39 @@ def save_weekly_schedule_to_storage(df: pd.DataFrame, year: int, week_num: int):
         return
     safe_save_dataframe(df, get_week_schedule_path(year, week_num))
     load_local_schedule.clear()
+
+
+# ---------------------------------------------------------
+# 17:30 SOFT-FINALIZED ROSTER STORAGE (STANDALONE DOCUMENT)
+# ---------------------------------------------------------
+def get_1730_roster_path(target_date_iso: str) -> str:
+    clean_date = str(target_date_iso).strip()
+    return f"{ROSTERS_1730_DIR}/roster_1730_{clean_date}.xlsx"
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load_1730_roster_from_storage(target_date_iso: str) -> pd.DataFrame:
+    if not target_date_iso:
+        return pd.DataFrame()
+    df = load_dataframe_auto(get_1730_roster_path(target_date_iso))
+    if not df.empty:
+        for col in df.columns:
+            if col not in ["Rank", "Other Shifts", "Base Score", "30d Att Penalty", "Effective Score"]:
+                df[col] = (
+                    df[col]
+                    .fillna("")
+                    .astype(str)
+                    .replace(["nan", "NaN", "None", "<NA>"], "")
+                )
+        return df.copy()
+    return pd.DataFrame()
+
+
+def save_1730_roster_to_storage(plan_df: pd.DataFrame, target_date_iso: str):
+    if plan_df is None or plan_df.empty or not target_date_iso:
+        return
+    safe_save_dataframe(plan_df, get_1730_roster_path(target_date_iso))
+    load_1730_roster_from_storage.clear()
 
 
 @st.cache_data(ttl=60, show_spinner=False)
