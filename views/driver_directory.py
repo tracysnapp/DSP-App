@@ -2,6 +2,7 @@ import pandas as pd
 import streamlit as st
 from engine import (
     MASTER_DRIVERS_PATH,
+    delete_driver_attendance,
     load_local_attendance_log,
     load_local_drivers,
     load_local_schedule,
@@ -43,7 +44,14 @@ def render_driver_directory_tab():
         else 0
     )
     standby_cnt = (
-        len(drivers_df[drivers_df["Status"].astype(str).str.upper().isin(["STANDBY", "LEAVE", "ON LEAVE"])])
+        len(
+            drivers_df[
+                drivers_df["Status"]
+                .astype(str)
+                .str.upper()
+                .isin(["STANDBY", "LEAVE", "ON LEAVE"])
+            ]
+        )
         if total_drivers > 0
         else 0
     )
@@ -61,7 +69,9 @@ def render_driver_directory_tab():
         int(att_metrics_df["Scheduled Shifts"].sum()) if not att_metrics_df.empty else 0
     )
     if total_sched_shifts > 0:
-        att_rate = max(0.0, 100.0 * (1.0 - (recent_inf_cnt / max(total_sched_shifts * 4, 1))))
+        att_rate = max(
+            0.0, 100.0 * (1.0 - (recent_inf_cnt / max(total_sched_shifts * 4, 1)))
+        )
         att_rate_str = f"{att_rate:.1f}%"
     else:
         att_rate_str = "100.0%"
@@ -99,13 +109,19 @@ def render_driver_directory_tab():
                     key="driver_status_filter",
                 )
             with f_col2:
-                name_search = st.text_input(
-                    "Search Driver",
-                    placeholder="Filter by name, ID, or role...",
-                    key="driver_search_box",
-                ).strip().lower()
+                name_search = (
+                    st.text_input(
+                        "Search Driver",
+                        placeholder="Filter by name, ID, or role...",
+                        key="driver_search_box",
+                    )
+                    .strip()
+                    .lower()
+                )
         with hdr_r:
-            st.markdown("<div style='padding-top: 1.5rem;'></div>", unsafe_allow_html=True)
+            st.markdown(
+                "<div style='padding-top: 1.5rem;'></div>", unsafe_allow_html=True
+            )
             save_drivers_btn = st.button(
                 "💾 Save Directory",
                 type="primary",
@@ -115,7 +131,9 @@ def render_driver_directory_tab():
 
         with st.expander("📤 Import Cortex Associate Roster", expanded=False):
             up_drivers = st.file_uploader(
-                "Upload Master Drivers File", type=["xlsx", "xls", "csv"], key="drivers_file_up"
+                "Upload Master Drivers File",
+                type=["xlsx", "xls", "csv"],
+                key="drivers_file_up",
             )
             if up_drivers and st.button("Apply Imported Driver File", type="primary"):
                 raw_d = (
@@ -143,10 +161,14 @@ def render_driver_directory_tab():
 
         driver_col_config = {
             "Driver Name": st.column_config.TextColumn("Driver Name", width="medium"),
-            "Transporter ID": st.column_config.TextColumn("Transporter ID", width="medium"),
+            "Transporter ID": st.column_config.TextColumn(
+                "Transporter ID", width="medium"
+            ),
             "Phone Number": st.column_config.TextColumn("Phone Number", width="medium"),
             "Status": st.column_config.SelectboxColumn(
-                "Status", options=["ACTIVE", "STANDBY", "LEAVE", "INACTIVE"], width="small"
+                "Status",
+                options=["ACTIVE", "STANDBY", "LEAVE", "INACTIVE"],
+                width="small",
             ),
             "Role": st.column_config.SelectboxColumn(
                 "Role",
@@ -166,7 +188,12 @@ def render_driver_directory_tab():
                 width="small",
             ),
             "Overall Score": st.column_config.NumberColumn(
-                "Score", min_value=0.0, max_value=100.0, step=0.1, format="%.1f", width="small"
+                "Score",
+                min_value=0.0,
+                max_value=100.0,
+                step=0.1,
+                format="%.1f",
+                width="small",
             ),
             "Standing": st.column_config.TextColumn("Standing", width="small"),
         }
@@ -192,7 +219,9 @@ def render_driver_directory_tab():
                     m = (
                         (full_drivers["Transporter ID"].astype(str).str.strip() == tid)
                         if tid
-                        else (full_drivers["Driver Name"].astype(str).str.strip() == dname)
+                        else (
+                            full_drivers["Driver Name"].astype(str).str.strip() == dname
+                        )
                     )
                     if m.any():
                         for col in edited_drivers.columns:
@@ -215,7 +244,9 @@ def render_driver_directory_tab():
         active_names = []
         if drivers_df is not None and not drivers_df.empty:
             act = drivers_df[drivers_df["Status"].astype(str).str.upper() == "ACTIVE"]
-            active_names = sorted(act["Driver Name"].dropna().astype(str).str.strip().unique().tolist())
+            active_names = sorted(
+                act["Driver Name"].dropna().astype(str).str.strip().unique().tolist()
+            )
 
         with st.expander("➕ Log Attendance Infraction", expanded=True):
             with st.form("log_attendance_form", clear_on_submit=True):
@@ -227,7 +258,9 @@ def render_driver_directory_tab():
                         else st.text_input("Driver Name")
                     )
                 with ac2:
-                    att_type = st.selectbox("Infraction Type", options=INFRACTION_TYPES)
+                    att_type = st.selectbox(
+                        "Infraction Type", options=INFRACTION_TYPES
+                    )
                 with ac3:
                     att_date = st.date_input("Date", value=pd.Timestamp.now().date())
 
@@ -235,7 +268,11 @@ def render_driver_directory_tab():
                     "Notes / Context", placeholder="e.g., Arrived 22 mins after standup"
                 )
 
-                if st.form_submit_button("💾 Log Attendance Infraction", type="primary", use_container_width=True):
+                if st.form_submit_button(
+                    "💾 Log Attendance Infraction",
+                    type="primary",
+                    use_container_width=True,
+                ):
                     if not str(att_driver).strip():
                         st.error("Driver Name is required.")
                     else:
@@ -262,4 +299,50 @@ def render_driver_directory_tab():
         if att_log_df is None or att_log_df.empty:
             st.info("No attendance infractions recorded.")
         else:
-            st.dataframe(att_log_df.iloc[::-1].reset_index(drop=True), use_container_width=True, hide_index=True)
+            reversed_att_df = att_log_df.iloc[::-1].copy()
+            st.dataframe(
+                reversed_att_df.reset_index(drop=True),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            delete_options = []
+            index_by_label = {}
+            for orig_idx in reversed_att_df.index:
+                r = att_log_df.loc[orig_idx]
+                lbl = (
+                    f"[{orig_idx + 1}] {r.get('Date', '')} — {r.get('Driver Name', '')}"
+                    f" ({r.get('Infraction Type', '')})"
+                )
+                if str(r.get("Notes", "")).strip():
+                    lbl += f" | {str(r.get('Notes', '')).strip()}"
+                delete_options.append(lbl)
+                index_by_label[lbl] = int(orig_idx)
+
+            del_c1, del_c2 = st.columns([4, 1])
+            with del_c1:
+                selected_del_lbl = st.selectbox(
+                    "Select Entry to Delete",
+                    options=delete_options,
+                    label_visibility="collapsed",
+                    key="att_single_delete_sel",
+                )
+            with del_c2:
+                if st.button(
+                    "🗑️ Delete Entry",
+                    type="primary",
+                    use_container_width=True,
+                    key="att_single_delete_btn",
+                ):
+                    target_idx = index_by_label[selected_del_lbl]
+                    deleted_row = att_log_df.loc[target_idx]
+                    updated_att = delete_driver_attendance(target_idx)
+                    st.session_state["attendance_log_df"] = updated_att
+                    log_dispatch_action(
+                        f"Deleted attendance entry ({deleted_row.get('Infraction Type', '')}"
+                        f" on {deleted_row.get('Date', '')}) for"
+                        f" {deleted_row.get('Driver Name', '')}.",
+                        username=st.session_state.get("user_name"),
+                    )
+                    st.toast("Attendance entry deleted!", icon="🗑️")
+                    st.rerun()
