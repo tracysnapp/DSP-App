@@ -1,9 +1,13 @@
-import datetime
 import pandas as pd
 import streamlit as st
 from engine import (
+    APP_ACCESS_PIN,
     CLOSING_CHECKLIST_PATH,
+    REQUIRE_LOGIN,
+    authenticate_user,
     cleanup_old_snapshots,
+    get_local_now,
+    get_local_today,
     list_snapshot_files,
     load_dataframe_auto,
     load_local_access_codes,
@@ -17,6 +21,7 @@ from engine import (
     log_dispatch_action,
     save_daily_closing_checklist,
     save_snapshot_file,
+    verify_access_pin,
 )
 from modules.roster import update_closing_checklist_assignments
 from views.access_codes import render_access_codes_tab
@@ -53,11 +58,53 @@ st.markdown(
 )
 
 # ---------------------------------------------------------
-# AUTO-AUTHENTICATE AS ADMIN ON PAGE LOAD
+# SESSION ACCESS GATE (OPTIONAL PIN OR FULL LOGIN VIA ENV)
 # ---------------------------------------------------------
-st.session_state["authenticated"] = True
-st.session_state["user_role"] = "Admin"
-st.session_state["user_name"] = "Operations Manager"
+if "authenticated" not in st.session_state:
+    st.session_state["authenticated"] = False
+
+if not st.session_state["authenticated"]:
+    if REQUIRE_LOGIN:
+        st.markdown("## 🚛 JNA Operations Command Center")
+        st.caption("Station DDK6 • Authorized Personnel Only")
+        with st.form("login_form", clear_on_submit=False):
+            u_in = st.text_input("Username")
+            p_in = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Sign In", use_container_width=True)
+            if submitted:
+                ok, role, display_name = authenticate_user(u_in, p_in)
+                if ok:
+                    st.session_state["authenticated"] = True
+                    st.session_state["user_role"] = role
+                    st.session_state["user_name"] = display_name
+                    st.rerun()
+                else:
+                    st.error("Invalid username or password.")
+        st.stop()
+    elif APP_ACCESS_PIN:
+        st.markdown("## 🚛 JNA Operations Command Center")
+        st.caption("Station DDK6 • Enter Command Desk PIN")
+        with st.form("pin_gate_form", clear_on_submit=True):
+            pin_in = st.text_input("Access PIN", type="password", max_chars=20)
+            submitted = st.form_submit_button("Unlock Workspace", use_container_width=True)
+            if submitted:
+                if verify_access_pin(pin_in):
+                    st.session_state["authenticated"] = True
+                    st.session_state["user_role"] = "Admin"
+                    st.session_state["user_name"] = "Operations Manager"
+                    log_dispatch_action(
+                        "Unlocked Command Center via PIN gate.",
+                        username="Operations Manager",
+                    )
+                    st.rerun()
+                else:
+                    st.error("Incorrect PIN.")
+        st.stop()
+    else:
+        # Instant auto-authenticate when no PIN or login requirement is configured
+        st.session_state["authenticated"] = True
+        st.session_state["user_role"] = "Admin"
+        st.session_state["user_name"] = "Operations Manager"
 
 # ---------------------------------------------------------
 # MASTER DATA INITIALIZATION & CALLBACKS
@@ -117,20 +164,22 @@ def update_live_roster(
     st.session_state["current_roster"] = new_roster_df.copy()
     update_closing_checklist_assignments(new_roster_df, st.session_state)
 
-    now_filename = f"roster_{pd.Timestamp.now().strftime('%Y-%m-%d_%H%M')}.xlsx"
-    save_snapshot_file(new_roster_df, now_filename)
+    now_filename = f"roster_{get_local_now().strftime('%Y-%m-%d_%H%M')}.xlsx"
+    saved_snap = save_snapshot_file(new_roster_df, now_filename)
     st.session_state["active_roster_label"] = (
         source_label if source_label else now_filename
     )
 
+    saved_closing = True
     if (
         "closing_df" in st.session_state
         and st.session_state["closing_df"] is not None
         and not st.session_state["closing_df"].empty
     ):
-        save_daily_closing_checklist(st.session_state["closing_df"])
+        saved_closing = save_daily_closing_checklist(st.session_state["closing_df"])
 
-    st.toast(toast_msg, icon="💾")
+    if saved_snap and saved_closing:
+        st.toast(toast_msg, icon="💾")
 
 
 # ---------------------------------------------------------
@@ -149,6 +198,7 @@ with st.sidebar:
         help="Clear local cache and pull latest files from Cloud Storage.",
     ):
         st.cache_data.clear()
+        st.session_state["gcs_generations"] = {}
         for key in [
             "fleet_df",
             "phones_df",
@@ -211,6 +261,12 @@ with st.sidebar:
     else:
         st.caption("No saved roster snapshots found in Cloud Storage.")
 
+    if REQUIRE_LOGIN or APP_ACCESS_PIN:
+        st.markdown("---")
+        if st.button("🔒 Lock Session", use_container_width=True):
+            st.session_state["authenticated"] = False
+            st.rerun()
+
 # ---------------------------------------------------------
 # COMPACT WORKSPACE HEADER & NAVIGATION
 # ---------------------------------------------------------
@@ -218,7 +274,7 @@ hdr_left, hdr_right = st.columns([3, 1])
 with hdr_left:
     st.markdown("## 🚛 JNA Operations Command Center")
 with hdr_right:
-    today_str = datetime.date.today().strftime("%a, %b %d, %Y")
+    today_str = get_local_today().strftime("%a, %b %d, %Y")
     st.markdown(
         f"<div style='text-align: right; padding-top: 0.75rem; color: gray;'>"
         f"<strong>Station DDK6</strong> &bull; {today_str}</div>",
