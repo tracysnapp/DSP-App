@@ -34,6 +34,11 @@ def get_local_today() -> datetime.date:
     return get_local_now().date()
 
 
+def get_local_date() -> datetime.date:
+    """Alias for get_local_today() returning current calendar date in America/Chicago."""
+    return get_local_today()
+
+
 # ---------------------------------------------------------
 # CONFIGURATION & STORAGE ABSTRACTION
 # ---------------------------------------------------------
