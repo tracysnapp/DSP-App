@@ -798,9 +798,26 @@ def save_driver_attendance(
     else:
         date_str = str(incident_date).strip()
 
+    # Match canonical Driver Name from Master Driver Directory if available
+    canonical_name = str(driver_name).strip()
+    drivers_df = st.session_state.get("drivers_df")
+    if drivers_df is None or drivers_df.empty:
+        drivers_df = load_local_drivers()
+    if (
+        drivers_df is not None
+        and not drivers_df.empty
+        and "Driver Name" in drivers_df.columns
+    ):
+        match = drivers_df[
+            drivers_df["Driver Name"].astype(str).str.strip().str.lower()
+            == canonical_name.lower()
+        ]
+        if not match.empty:
+            canonical_name = str(match.iloc[0]["Driver Name"]).strip()
+
     new_record = {
         "Date": date_str,
-        "Driver Name": str(driver_name).strip(),
+        "Driver Name": canonical_name,
         "Infraction Type": str(infraction_type).strip(),
         "Logged By": str(logged_by).strip(),
         "Notes": str(notes).strip(),
@@ -808,6 +825,7 @@ def save_driver_attendance(
     updated_df = pd.concat([att_df, pd.DataFrame([new_record])], ignore_index=True)
     safe_save_dataframe(updated_df, ATTENDANCE_LOG_PATH, allow_empty=True)
     load_local_attendance_log.clear()
+    st.session_state["attendance_log_df"] = updated_df
     return updated_df
 
 
@@ -817,6 +835,7 @@ def delete_driver_attendance(row_idx):
         att_df = att_df.drop(index=row_idx).reset_index(drop=True)
         safe_save_dataframe(att_df, ATTENDANCE_LOG_PATH, allow_empty=True)
         load_local_attendance_log.clear()
+        st.session_state["attendance_log_df"] = att_df
     return att_df
 
 
