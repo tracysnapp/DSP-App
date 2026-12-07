@@ -1,16 +1,17 @@
 import pandas as pd
 import streamlit as st
 from engine import (
-    ATTENDANCE_LOG_PATH,
     MASTER_DRIVERS_PATH,
     load_local_attendance_log,
     load_local_drivers,
     load_local_schedule,
     log_dispatch_action,
     safe_save_dataframe,
+    save_driver_attendance,
 )
 from modules.fleet import process_driver_data
 from modules.schedule import calculate_driver_attendance_metrics
+from views.scheduler_view import get_current_amazon_week_info
 
 INFRACTION_TYPES = [
     "Late Arrival (< 15 mins)",
@@ -30,10 +31,9 @@ def render_driver_directory_tab():
         drivers_df = load_local_drivers()
         st.session_state["drivers_df"] = drivers_df
 
-    att_log_df = st.session_state.get("attendance_log_df")
-    if att_log_df is None:
-        att_log_df = load_local_attendance_log()
-        st.session_state["attendance_log_df"] = att_log_df
+    # Always pull fresh from cached loader so logs created in Dispatch Roster appear immediately
+    att_log_df = load_local_attendance_log()
+    st.session_state["attendance_log_df"] = att_log_df
 
     # KPI Calculations
     total_drivers = len(drivers_df) if drivers_df is not None else 0
@@ -54,7 +54,8 @@ def render_driver_directory_tab():
         cutoff_30 = pd.Timestamp.now() - pd.Timedelta(days=30)
         recent_inf_cnt = int((parsed_dates.isna() | (parsed_dates >= cutoff_30)).sum())
 
-    sched_df = load_local_schedule()
+    curr_op_year, curr_amazon_week = get_current_amazon_week_info()
+    sched_df = load_local_schedule(int(curr_op_year), int(curr_amazon_week))
     att_metrics_df = calculate_driver_attendance_metrics(sched_df, att_log_df)
     total_sched_shifts = (
         int(att_metrics_df["Scheduled Shifts"].sum()) if not att_metrics_df.empty else 0
@@ -238,20 +239,13 @@ def render_driver_directory_tab():
                     if not str(att_driver).strip():
                         st.error("Driver Name is required.")
                     else:
-                        new_rec = pd.DataFrame(
-                            [
-                                {
-                                    "Date": str(att_date),
-                                    "Driver Name": str(att_driver).strip(),
-                                    "Infraction Type": str(att_type).strip(),
-                                    "Logged By": st.session_state.get("user_name", "Dispatch"),
-                                    "Notes": str(att_notes).strip(),
-                                }
-                            ]
+                        updated_att = save_driver_attendance(
+                            driver_name=att_driver,
+                            infraction_type=att_type,
+                            logged_by=st.session_state.get("user_name", "Dispatch"),
+                            notes=att_notes,
+                            incident_date=att_date,
                         )
-                        updated_att = pd.concat([att_log_df, new_rec], ignore_index=True)
-                        safe_save_dataframe(updated_att, ATTENDANCE_LOG_PATH)
-                        load_local_attendance_log.clear()
                         st.session_state["attendance_log_df"] = updated_att
                         log_dispatch_action(
                             f"Logged attendance infraction ({att_type}) for {att_driver}.",
