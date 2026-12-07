@@ -4,6 +4,8 @@ import json
 import math
 import urllib.request
 import pandas as pd
+from engine import get_local_today
+from modules.fleet import normalize_person_name
 
 try:
     from reportlab.lib import colors
@@ -92,7 +94,6 @@ def normalize_standing_rules(standing_rules_dict):
                     "rules": clean_rules,
                 }
         else:
-            # Legacy single-rule format migration
             days = [str(d).strip() for d in val.get("days", []) if str(d).strip() in DAY_ORDER]
             shift = str(val.get("shift", "")).strip()
             if days and shift:
@@ -114,14 +115,7 @@ def normalize_standing_rules(standing_rules_dict):
 
 
 def get_driver_rule_constraints(standing_rules_dict, driver_name):
-    """
-    Returns aggregated constraints for a single driver:
-      - blocked_days: set of day prefixes ('Sun'..'Sat') marked 'Cannot Work'
-      - fixed_shifts: dict {day_prefix: shift_code} for Fixed Days rules
-      - quota_rules: list of {'shift': str, 'days_per_week': int}
-      - lock_only_fixed_days: bool
-      - is_1730_locked_day(day_prefix): helper check
-    """
+    """Returns aggregated constraints for a single driver."""
     norm = normalize_standing_rules(standing_rules_dict)
     entry = norm.get(str(driver_name).strip().lower(), {})
     rules = entry.get("rules", [])
@@ -201,7 +195,6 @@ def apply_standing_schedules_to_df(
         blocked_days = constraints["blocked_days"]
         fixed_shifts = constraints["fixed_shifts"]
 
-        # 1. Apply Fixed Working Days (skip any day marked Cannot Work)
         for d_prefix, fixed_shift in fixed_shifts.items():
             if d_prefix in blocked_days:
                 continue
@@ -214,7 +207,6 @@ def apply_standing_schedules_to_df(
             if overwrite_existing or curr_val in ["", "None", "nan", "NaN"]:
                 df.at[idx, dh] = fixed_shift
 
-        # 2. Enforce 'Cannot Work' blackout days as 'Off' (unless already 'Rqst Off')
         for d_prefix in blocked_days:
             dh = day_prefix_to_header.get(d_prefix)
             if not dh or dh not in df.columns:
@@ -255,7 +247,6 @@ def send_discord_webhook(webhook_url, content_text):
 def generate_discord_schedule(schedule_df, week_str="18-Oct to 24-Oct"):
     """
     Generates a tabular monospace Discord schedule announcement sorted alphabetically by First Name.
-    Supports both Sun-Sat and dated column headers (e.g. 'Sun 15 Nov') and shift codes.
     """
     if schedule_df is None or schedule_df.empty:
         return "```\nNo weekly schedule available.\n```"
@@ -268,7 +259,7 @@ def generate_discord_schedule(schedule_df, week_str="18-Oct to 24-Oct"):
             def split_name(val):
                 parts = str(val).strip().split(" ", 1)
                 if len(parts) == 2:
-                    return parts[1], parts[0]  # Last, First
+                    return parts[1], parts[0]
                 return parts[0], ""
 
             df["Last Name"], df["First Name"] = zip(
@@ -364,7 +355,7 @@ def generate_schedule_pdf(
         )
 
     buffer = io.BytesIO()
-    page_w, page_h = landscape(letter)  # 792 x 612 pt
+    page_w, page_h = landscape(letter)
     c = canvas.Canvas(buffer, pagesize=(page_w, page_h))
 
     margin_x = 34
@@ -423,6 +414,7 @@ def generate_schedule_pdf(
     if not formatted_rows:
         formatted_rows = [["No scheduled team members", "", "", "", "", "", "", "", "0"]]
 
+    today = get_local_today()
     if day_dates and len(day_dates) >= 7:
         start_dt = day_dates[0]
         end_dt = day_dates[6]
@@ -432,12 +424,11 @@ def generate_schedule_pdf(
             f"{d.strftime('%a')}\n{d.strftime('%m-%d')}" for d in day_dates[:7]
         ] + ["Days"]
     else:
-        today = datetime.date.today()
         date_range_str = today.strftime("%b %d, %Y")
         week_start_iso = today.strftime("%Y-%m-%d")
         col_headers = ["Team member"] + DAY_ORDER + ["Days"]
 
-    generated_str = datetime.date.today().strftime("%m/%d/%Y")
+    generated_str = today.strftime("%m/%d/%Y")
     rev_text = (
         revision_label
         if revision_label
@@ -619,7 +610,7 @@ def generate_discord_top_drivers(
     top_drivers_df, week_str="2026-W41", min_pkg_threshold=100
 ):
     """
-    Generates Discord Top Driver Announcements filtering out nursery / ultra-low volume routes 
+    Generates Discord Top Driver Announcements filtering out nursery / ultra-low volume routes
     to ensure bonus recognition goes to full-volume DAs.
     """
     if top_drivers_df is None or top_drivers_df.empty:
@@ -728,7 +719,7 @@ def _would_exceed_consecutive_limit(
 
 
 def _compute_attendance_penalty_map(attendance_log_df=None):
-    """Computes trailing 30-day attendance penalty points per driver (lowercase)."""
+    """Computes trailing 30-day attendance penalty points per driver (canonical first+last key)."""
     if attendance_log_df is None:
         try:
             from engine import load_local_attendance_log
@@ -740,10 +731,11 @@ def _compute_attendance_penalty_map(attendance_log_df=None):
     if attendance_log_df is None or attendance_log_df.empty or "Driver Name" not in attendance_log_df.columns:
         return penalties
 
-    cutoff = datetime.date.today() - datetime.timedelta(days=30)
+    cutoff = get_local_today() - datetime.timedelta(days=30)
     for _, row in attendance_log_df.iterrows():
-        dn = str(row.get("Driver Name", "")).strip().lower()
-        if not dn:
+        dn_raw = str(row.get("Driver Name", "")).strip()
+        dn_norm = normalize_person_name(dn_raw)
+        if not dn_norm:
             continue
         try:
             if pd.to_datetime(row.get("Date")).date() < cutoff:
@@ -760,7 +752,7 @@ def _compute_attendance_penalty_map(attendance_log_df=None):
             pts = 2.0
         else:
             pts = 0.0
-        penalties[dn] = penalties.get(dn, 0.0) + pts
+        penalties[dn_norm] = penalties.get(dn_norm, 0.0) + pts
 
     return penalties
 
@@ -811,16 +803,7 @@ def auto_generate_pattern_weekly_schedule(
     standing_rules_dict=None,
     attendance_log_df=None,
 ):
-    """
-    Demand-balanced auto-scheduler supporting multiple standing rules per driver:
-    - Step 0: Applies Fixed Days standing rules and enforces 'Cannot Work' blackout days ('Off').
-    - Step 0b: Fulfills Weekly Quota standing rules (e.g., 2 days OPS-AM + 2 days Driver)
-      respecting 'Cannot Work' days, 'Rqst Off', and max consecutive days.
-    - Pass 1: Ensures every remaining unlocked driver receives at least `min_shifts_per_driver`
-      (2 shifts/week) in reliability-adjusted scorecard-rank order.
-    - Pass 2: Tops up unlocked drivers up to `target_shifts_per_driver` (4 shifts/week)
-      within daily +20% overstrength targets.
-    """
+    """Demand-balanced auto-scheduler supporting multiple standing rules per driver."""
     if schedule_df is None or schedule_df.empty:
         return schedule_df
 
@@ -837,7 +820,6 @@ def auto_generate_pattern_weekly_schedule(
                 if val not in protected_statuses:
                     df.at[idx, dh] = ""
 
-    # Step 0: Apply Fixed Days standing rules and Cannot Work blackout days
     if norm_rules:
         df = apply_standing_schedules_to_df(
             df,
@@ -877,28 +859,27 @@ def auto_generate_pattern_weekly_schedule(
         r_col = next((c for c in drivers_df.columns if "role" in c.lower()), None)
 
         for _, r in drivers_df.iterrows():
-            d_name = str(r.get("Driver Name", "")).strip().lower()
+            d_norm = normalize_person_name(r.get("Driver Name", ""))
+            if not d_norm:
+                continue
             if p_col:
-                pref_map[d_name] = str(r.get(p_col, "Any")).strip()
+                pref_map[d_norm] = str(r.get(p_col, "Any")).strip()
             if r_col:
-                role_map[d_name] = str(r.get(r_col, "Driver Associate")).strip()
+                role_map[d_norm] = str(r.get(r_col, "Driver Associate")).strip()
             if s_col:
                 try:
                     base_sc = float(r.get(s_col, 100.0))
                 except Exception:
                     base_sc = 100.0
-                score_map[d_name] = base_sc - att_penalties.get(d_name, 0.0)
+                score_map[d_norm] = base_sc - att_penalties.get(d_norm, 0.0)
 
     df["__temp_score"] = (
         df["Driver Name"]
-        .astype(str)
-        .str.strip()
-        .str.lower()
+        .apply(normalize_person_name)
         .map(lambda n: score_map.get(n, 100.0 - att_penalties.get(n, 0.0)))
     )
     df = df.sort_values(by="__temp_score", ascending=False).reset_index(drop=True)
 
-    # Roster 20% overstrength from daily target to account for sweepers, helpers, and call-outs
     buffered_targets = {
         dh: (
             int(math.ceil(expected_routes_dict.get(dh, 0) * 1.20))
@@ -917,19 +898,19 @@ def auto_generate_pattern_weekly_schedule(
         for idx, row in df.iterrows()
     }
 
-    # Step 0b: Fulfill Weekly Quota Standing Rules (e.g. 2 days OPS-AM + 2 days Driver)
+    # Step 0b: Fulfill Weekly Quota Standing Rules
     for idx, row in df.iterrows():
-        d_name = str(row.get("Driver Name", "")).strip().lower()
-        constraints = get_driver_rule_constraints(norm_rules, d_name)
+        d_raw_lower = str(row.get("Driver Name", "")).strip().lower()
+        d_norm = normalize_person_name(d_raw_lower)
+        constraints = get_driver_rule_constraints(norm_rules, d_raw_lower)
         quota_rules = constraints["quota_rules"]
         if not quota_rules:
             continue
 
         blocked_days = constraints["blocked_days"]
-        driver_pref = pref_map.get(d_name, "Any").title()
+        driver_pref = pref_map.get(d_norm, "Any").title()
         trailing_streak = trailing_streaks[idx]
 
-        # Prioritize non-Driver quotas (like OPS-AM/OPS-PM) first, then Driver quotas
         sorted_quotas = sorted(
             quota_rules,
             key=lambda q: 0 if q["shift"] != "Driver" else 1,
@@ -964,7 +945,6 @@ def auto_generate_pattern_weekly_schedule(
                 if existing_val != "" and existing_val.lower() not in ["none", "nan"]:
                     continue
 
-                # For Driver shifts, skip days with 0 expected routes
                 if target_shift == "Driver" and buffered_targets[dh] <= 0:
                     continue
 
@@ -981,22 +961,21 @@ def auto_generate_pattern_weekly_schedule(
                 df.at[idx, dh] = target_shift
                 remaining -= 1
 
-    # Determine which drivers have standing rules that cap/lock their weekly schedule
     strictly_locked_drivers = set()
     for dn_key in norm_rules:
         c_info = get_driver_rule_constraints(norm_rules, dn_key)
-        # Locked if user checked "Lock strictly to these fixed days" OR if driver has Weekly Quota rules
         if c_info["lock_only_fixed_days"] or len(c_info["quota_rules"]) > 0:
             strictly_locked_drivers.add(dn_key)
 
     def _assign_shifts_up_to_cap(shift_cap, allow_overflow_for_minimum=False):
         for idx, row in df.iterrows():
-            d_name = str(row.get("Driver Name", "")).strip().lower()
+            d_raw_lower = str(row.get("Driver Name", "")).strip().lower()
+            d_norm = normalize_person_name(d_raw_lower)
 
-            if d_name in strictly_locked_drivers:
+            if d_raw_lower in strictly_locked_drivers:
                 continue
 
-            constraints = get_driver_rule_constraints(norm_rules, d_name)
+            constraints = get_driver_rule_constraints(norm_rules, d_raw_lower)
             blocked_days = constraints["blocked_days"]
 
             current_shifts = sum(
@@ -1007,8 +986,8 @@ def auto_generate_pattern_weekly_schedule(
             if current_shifts >= shift_cap:
                 continue
 
-            driver_pref = pref_map.get(d_name, "Any").title()
-            driver_role = role_map.get(d_name, "Driver Associate").lower()
+            driver_pref = pref_map.get(d_norm, "Any").title()
+            driver_role = role_map.get(d_norm, "Driver Associate").lower()
             trailing_streak = trailing_streaks[idx]
 
             candidate_indices = _ordered_candidate_day_indices(
@@ -1056,18 +1035,14 @@ def auto_generate_pattern_weekly_schedule(
                     pm_count = len(df[df[dh] == "OPS-PM"])
                     shift_label = "OPS-AM" if am_count <= pm_count else "OPS-PM"
                 else:
-                    # Weekly auto-scheduler only rosters Drivers; Sweepers/Helpers are assigned at 17:30
                     shift_label = "Driver"
 
                 df.at[idx, dh] = shift_label
                 current_shifts += 1
 
-    # Pass 1: Guarantee minimum 2 shifts/week across all non-locked drivers in priority order
     _assign_shifts_up_to_cap(
         min_shifts_per_driver, allow_overflow_for_minimum=True
     )
-
-    # Pass 2: Top up highest-priority drivers up to full 4 shifts/week
     _assign_shifts_up_to_cap(
         target_shifts_per_driver, allow_overflow_for_minimum=False
     )
@@ -1085,10 +1060,7 @@ def auto_generate_pattern_weekly_schedule(
 
 
 def calculate_driver_attendance_metrics(schedule_df, attendance_log_df):
-    """
-    Cross-references scheduled shift counts against logged infractions in attendance_log.xlsx.
-    Supports both Sun-Sat and dated headers ('Sun 15 Nov', etc.).
-    """
+    """Cross-references scheduled shift counts against logged infractions in attendance_log.xlsx."""
     if schedule_df is None or schedule_df.empty:
         return pd.DataFrame(
             columns=[
@@ -1107,11 +1079,11 @@ def calculate_driver_attendance_metrics(schedule_df, attendance_log_df):
     infractions_by_driver = {}
     if attendance_log_df is not None and not attendance_log_df.empty:
         for _, row in attendance_log_df.iterrows():
-            d = str(row.get("Driver Name", "")).strip()
+            d_norm = normalize_person_name(row.get("Driver Name", ""))
             itype = str(row.get("Infraction Type", "")).strip().upper()
-            if d:
-                if d not in infractions_by_driver:
-                    infractions_by_driver[d] = {
+            if d_norm:
+                if d_norm not in infractions_by_driver:
+                    infractions_by_driver[d_norm] = {
                         "LATE": 0,
                         "CALLOUT": 0,
                         "NOSHOW": 0,
@@ -1119,13 +1091,13 @@ def calculate_driver_attendance_metrics(schedule_df, attendance_log_df):
                     }
 
                 if "LATE" in itype:
-                    infractions_by_driver[d]["LATE"] += 1
+                    infractions_by_driver[d_norm]["LATE"] += 1
                 elif "CALL-OUT" in itype or "CALLOUT" in itype or "CALL OUT" in itype:
-                    infractions_by_driver[d]["CALLOUT"] += 1
+                    infractions_by_driver[d_norm]["CALLOUT"] += 1
                 elif "NO-SHOW" in itype or "NOSHOW" in itype or "NCNS" in itype or "NO-CALL" in itype:
-                    infractions_by_driver[d]["NOSHOW"] += 1
+                    infractions_by_driver[d_norm]["NOSHOW"] += 1
                 elif "INCOMPLETE" in itype or "LEFT EARLY" in itype:
-                    infractions_by_driver[d]["INCOMPLETE"] += 1
+                    infractions_by_driver[d_norm]["INCOMPLETE"] += 1
 
     day_cols = [
         c for d in DAY_ORDER if (c := _find_day_column(schedule_df.columns, d))
@@ -1135,6 +1107,7 @@ def calculate_driver_attendance_metrics(schedule_df, attendance_log_df):
         d_name = str(row.get("Driver Name", "")).strip()
         if not d_name:
             continue
+        d_norm = normalize_person_name(d_name)
 
         scheduled_cnt = 0
         for col in day_cols:
@@ -1152,7 +1125,7 @@ def calculate_driver_attendance_metrics(schedule_df, attendance_log_df):
                 scheduled_cnt += 1
 
         d_counts = infractions_by_driver.get(
-            d_name, {"LATE": 0, "CALLOUT": 0, "NOSHOW": 0, "INCOMPLETE": 0}
+            d_norm, {"LATE": 0, "CALLOUT": 0, "NOSHOW": 0, "INCOMPLETE": 0}
         )
         total_inf = (
             d_counts["LATE"]
