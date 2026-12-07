@@ -142,6 +142,9 @@ def _get_today_schedule_df():
         return st.session_state["schedule_df"], curr_week_key
 
     loaded_sch = load_local_schedule(int(curr_op_year), int(curr_amazon_week))
+    if loaded_sch is not None and not loaded_sch.empty:
+        st.session_state["schedule_df"] = loaded_sch
+        st.session_state["loaded_week_key"] = curr_week_key
     return loaded_sch, curr_week_key
 
 
@@ -153,6 +156,24 @@ def _get_today_col_in_schedule(sch_df: pd.DataFrame):
         if str(c).strip().lower().startswith(today_abbr):
             return c
     return None
+
+
+def _get_active_routed_names() -> list:
+    """Extracts all Driver and Helper names currently on the interactive dispatch roster."""
+    roster_df = st.session_state.get("current_roster")
+    if roster_df is None or roster_df.empty:
+        return []
+
+    routed = []
+    if "Driver" in roster_df.columns:
+        routed.extend(roster_df["Driver"].dropna().astype(str).str.strip().tolist())
+    if "Helper" in roster_df.columns:
+        routed.extend(roster_df["Helper"].dropna().astype(str).str.strip().tolist())
+    return [
+        n
+        for n in routed
+        if n and n.lower() not in ["nan", "none", "null", "unassigned", "unassigned sweeper"]
+    ]
 
 
 def _get_smart_backfill_options(
@@ -264,7 +285,7 @@ def _get_smart_backfill_options(
 def _render_scheduled_not_routed_alert(
     today_sch_df, routed_names, drivers_df, week_key_label, active_user="Dispatcher"
 ):
-    """Renders the morning 'Scheduled but Not Routed' banner, table, and 1-click Call-Out/NCNS/Late logger."""
+    """Renders the morning 'Scheduled but Not Routed' banner, shift-type editor, and 1-click Call-Out/NCNS/Late logger."""
     if today_sch_df is None or today_sch_df.empty:
         return
 
@@ -291,8 +312,8 @@ def _render_scheduled_not_routed_alert(
                 st.info(
                     f"**{len(unrouted_df)} driver(s)/helper(s)** are scheduled for"
                     f" **{today_date_label}** in the Master Schedule but do **not**"
-                    " have a route assigned below (expect them for Sweeper/Rescue or"
-                    " log Call-Out / NCNS):"
+                    " have a route assigned below (expect them for Sweeper/Rescue,"
+                    " update their scheduled shift type, or log Call-Out / NCNS):"
                 )
                 st.dataframe(unrouted_df, use_container_width=True, hide_index=True)
 
@@ -302,8 +323,6 @@ def _render_scheduled_not_routed_alert(
                     f" {', '.join(routed_unscheduled)}"
                 )
 
-            # Quick Morning Attendance Logger (Call-Out / NCNS / Late) -> Appends to Master Driver Directory & Attendance
-            st.markdown("##### 🚨 Log Morning Call-Out / No-Call No-Show / Late")
             unrouted_names = (
                 unrouted_df["Driver Name"].dropna().astype(str).str.strip().tolist()
                 if not unrouted_df.empty and "Driver Name" in unrouted_df.columns
@@ -321,8 +340,93 @@ def _render_scheduled_not_routed_alert(
                 and "Driver Name" in drivers_df.columns
                 else []
             )
+            sched_choices = list(dict.fromkeys(unrouted_names + all_sched_names))
             att_choices = list(dict.fromkeys(unrouted_names + all_sched_names + dir_names))
 
+            # ---------------------------------------------------------
+            # A. UPDATE TODAY'S SCHEDULED SHIFT TYPE
+            # ---------------------------------------------------------
+            today_col = _get_today_col_in_schedule(today_sch_df)
+            if sched_choices and today_col:
+                st.markdown(f"##### 🔄 Change Today's Scheduled Shift Type ({today_date_label})")
+                sc1, sc2, sc3 = st.columns([1.6, 1.4, 1])
+                with sc1:
+                    shift_edit_driver = st.selectbox(
+                        "Driver",
+                        options=sched_choices,
+                        key="morning_shift_edit_driver_sel",
+                    )
+                current_shift_val = ""
+                match_row = today_sch_df[
+                    today_sch_df["Driver Name"].astype(str).str.strip().str.lower()
+                    == shift_edit_driver.strip().lower()
+                ]
+                if not match_row.empty:
+                    current_shift_val = str(match_row.iloc[0].get(today_col, "")).strip()
+
+                shift_type_options = [
+                    "Driver",
+                    "Sweeper",
+                    "Helper",
+                    "On-Call",
+                    "OPS-AM",
+                    "OPS-PM",
+                    "Off",
+                    "PTO",
+                ]
+                default_shift_idx = (
+                    shift_type_options.index(current_shift_val)
+                    if current_shift_val in shift_type_options
+                    else 0
+                )
+                with sc2:
+                    new_shift_type = st.selectbox(
+                        f"Shift Type (Current: {current_shift_val or 'Unset'})",
+                        options=shift_type_options,
+                        index=default_shift_idx,
+                        key="morning_shift_edit_type_sel",
+                    )
+                with sc3:
+                    st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+                    if st.button(
+                        "💾 Update Shift",
+                        type="secondary",
+                        use_container_width=True,
+                        key="morning_shift_edit_submit_btn",
+                    ):
+                        curr_yr, curr_wk = get_current_amazon_week_info()
+                        updated_sch = today_sch_df.copy()
+                        mask = (
+                            updated_sch["Driver Name"]
+                            .astype(str)
+                            .str.strip()
+                            .str.lower()
+                            == shift_edit_driver.strip().lower()
+                        )
+                        if mask.any():
+                            updated_sch.loc[mask, today_col] = new_shift_type
+                            save_weekly_schedule_to_storage(
+                                updated_sch, year=curr_yr, week_num=curr_wk
+                            )
+                            st.session_state["schedule_df"] = updated_sch
+                            st.session_state["loaded_week_key"] = (
+                                f"{int(curr_yr)}-W{int(curr_wk):02d}"
+                            )
+                            log_dispatch_action(
+                                f"Changed {shift_edit_driver}'s scheduled shift on {today_col} from"
+                                f" '{current_shift_val}' to '{new_shift_type}'.",
+                                username=active_user,
+                            )
+                            st.toast(
+                                f"Updated {shift_edit_driver} to {new_shift_type}!",
+                                icon="🔄",
+                            )
+                            st.rerun()
+
+            # ---------------------------------------------------------
+            # B. QUICK MORNING ATTENDANCE LOGGER
+            # ---------------------------------------------------------
+            st.markdown("##### 🚨 Log Morning Call-Out / No-Call No-Show / Late")
             morning_status_options = [
                 "No-Call / No-Show",
                 "Call-Out (Unexcused)",
@@ -373,7 +477,6 @@ def _render_scheduled_not_routed_alert(
                         # If Call-Out, NCNS, or VTO, flip today's schedule cell to Off
                         if any(k in att_type for k in ["No-Show", "Call-Out", "VTO"]):
                             curr_yr, curr_wk = get_current_amazon_week_info()
-                            today_col = _get_today_col_in_schedule(today_sch_df)
                             if today_col:
                                 updated_sch = today_sch_df.copy()
                                 mask = (
@@ -389,6 +492,9 @@ def _render_scheduled_not_routed_alert(
                                         updated_sch, year=curr_yr, week_num=curr_wk
                                     )
                                     st.session_state["schedule_df"] = updated_sch
+                                    st.session_state["loaded_week_key"] = (
+                                        f"{int(curr_yr)}-W{int(curr_wk):02d}"
+                                    )
 
                         log_dispatch_action(
                             f"Logged attendance '{att_type}' for {att_driver}. Notes: {att_notes}",
@@ -438,11 +544,13 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
             active_fleet_df = fleet.copy()
 
         active_count = len(active_fleet_df)
-
-        if (
+        has_active_roster = (
             "current_roster" in st.session_state
+            and st.session_state["current_roster"] is not None
             and not st.session_state["current_roster"].empty
-        ):
+        )
+
+        if has_active_roster:
             r_col1, r_col2, r_col3 = st.columns([3, 1, 1])
 
             with r_col2:
@@ -470,10 +578,8 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
                     st.toast("Cleared active roster and closing checklist!", icon="🧹")
                     st.rerun()
 
-        if cortex_file or (
-            "current_roster" in st.session_state
-            and not st.session_state["current_roster"].empty
-        ):
+        if cortex_file or has_active_roster:
+            cortex_drivers = []
             if cortex_file:
                 routes_df = (
                     pd.read_excel(cortex_file)
@@ -489,7 +595,6 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
                     ),
                     None,
                 )
-                cortex_drivers = []
                 if driver_col:
                     cortex_drivers = [
                         str(d).strip()
@@ -554,12 +659,6 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
                 c1, c2 = st.columns(2)
                 c1.metric("Today's Cortex Routes", len(routes_df))
                 c2.metric("Active Vans (Status: UP)", active_count)
-
-                # Show Morning Scheduled-but-Not-Routed Flag immediately upon Cortex upload
-                if cortex_drivers:
-                    _render_scheduled_not_routed_alert(
-                        today_sch_df, cortex_drivers, drivers_df, curr_week_key, active_user
-                    )
 
                 # PRIORITY VAN PRE-ASSIGNMENT SELECTION
                 with st.expander(
@@ -663,25 +762,21 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
                     )
                     st.rerun()
 
-            if (
-                "current_roster" in st.session_state
-                and not st.session_state["current_roster"].empty
-            ):
-                # Show Morning Scheduled-but-Not-Routed Flag against active roster when no new file is staged
-                if not cortex_file:
-                    active_routed = (
-                        st.session_state["current_roster"]["Driver"].dropna().tolist()
-                        if "Driver" in st.session_state["current_roster"].columns
-                        else []
-                    )
-                    if "Helper" in st.session_state["current_roster"].columns:
-                        active_routed.extend(
-                            st.session_state["current_roster"]["Helper"].dropna().tolist()
-                        )
-                    _render_scheduled_not_routed_alert(
-                        today_sch_df, active_routed, drivers_df, curr_week_key, active_user
-                    )
+            # Always compare Morning Attendance & Unrouted Check against the live interactive roster
+            # when active (so replacement drivers/sweepers drop off immediately), falling back to Cortex export
+            effective_routed_names = (
+                _get_active_routed_names() if has_active_roster else cortex_drivers
+            )
+            if effective_routed_names:
+                _render_scheduled_not_routed_alert(
+                    today_sch_df,
+                    effective_routed_names,
+                    drivers_df,
+                    curr_week_key,
+                    active_user,
+                )
 
+            if has_active_roster:
                 st.markdown("---")
 
                 with st.expander(
