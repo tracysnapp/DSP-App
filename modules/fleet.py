@@ -1,4 +1,101 @@
+from difflib import SequenceMatcher
+import re
 import pandas as pd
+
+
+def _normalize_driver_tokens(name_str: str) -> str:
+    """Normalizes driver name strings into 'first last' lowercase tokens for matching."""
+    if pd.isna(name_str) or not str(name_str).strip():
+        return ""
+    s = str(name_str).strip().lower()
+    if "," in s:
+        parts = [p.strip() for p in s.split(",", 1)]
+        if len(parts) == 2:
+            s = f"{parts[1]} {parts[0]}"
+    s = re.sub(r"[^a-z\s]", "", s)
+    tokens = s.split()
+    if not tokens:
+        return ""
+    if len(tokens) == 1:
+        return tokens[0]
+    return f"{tokens[0]} {tokens[-1]}"
+
+
+def resolve_canonical_driver_name(
+    raw_name: str,
+    drivers_df: pd.DataFrame,
+    transporter_id: str = "",
+    similarity_threshold: float = 0.85,
+) -> str:
+    """
+    Maps a raw Cortex driver name/Transporter ID to the canonical Driver Name
+    in master_drivers.xlsx, falling back to cleaned 'First Last' format if not found.
+    """
+    if pd.isna(raw_name) or not str(raw_name).strip():
+        return ""
+
+    clean_raw = str(raw_name).strip()
+    if "," in clean_raw:
+        parts = [p.strip() for p in clean_raw.split(",", 1)]
+        if len(parts) == 2 and parts[0] and parts[1]:
+            clean_raw = f"{parts[1]} {parts[0]}"
+
+    if (
+        drivers_df is None
+        or drivers_df.empty
+        or "Driver Name" not in drivers_df.columns
+    ):
+        return clean_raw
+
+    # 1. Exact Transporter ID match (highest priority)
+    clean_tid = (
+        ""
+        if pd.isna(transporter_id)
+        else str(transporter_id).strip().upper()
+    )
+    if (
+        clean_tid
+        and clean_tid not in ["NAN", "NONE", "NULL"]
+        and "Transporter ID" in drivers_df.columns
+    ):
+        tid_series = (
+            drivers_df["Transporter ID"].fillna("").astype(str).str.strip().str.upper()
+        )
+        tid_match = drivers_df[tid_series == clean_tid]
+        if not tid_match.empty:
+            canon = str(tid_match.iloc[0]["Driver Name"]).strip()
+            if canon:
+                return canon
+
+    # 2. Exact case-insensitive full name match
+    raw_lower = clean_raw.lower()
+    for _, row in drivers_df.iterrows():
+        known = str(row.get("Driver Name", "")).strip()
+        if known and known.lower() == raw_lower:
+            return known
+
+    # 3. Normalized first+last token or fuzzy match (handles middle names / minor typos)
+    raw_norm = _normalize_driver_tokens(clean_raw)
+    if not raw_norm:
+        return clean_raw
+
+    best_match = None
+    best_score = 0.0
+    for _, row in drivers_df.iterrows():
+        known = str(row.get("Driver Name", "")).strip()
+        if not known:
+            continue
+        known_norm = _normalize_driver_tokens(known)
+        if not known_norm:
+            continue
+        if raw_norm == known_norm:
+            return known
+        ratio = SequenceMatcher(None, raw_norm, known_norm).ratio()
+        if ratio >= similarity_threshold and ratio > best_score:
+            best_score = ratio
+            best_match = known
+
+    return best_match if best_match else clean_raw
 
 
 def process_fleet_data(vans_df):
