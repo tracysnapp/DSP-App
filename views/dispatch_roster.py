@@ -27,6 +27,7 @@ from modules.roster import (
     run_auto_assignment,
     update_closing_checklist_assignments,
 )
+from views.driver_directory import INFRACTION_TYPES
 from views.scheduler_view import get_current_amazon_week_info
 
 
@@ -188,7 +189,9 @@ def _get_smart_backfill_options(
                 sc = 100.0
             score_map[nm] = sc
 
-    att_df = load_local_attendance_log()
+    att_df = st.session_state.get("attendance_log_df")
+    if att_df is None:
+        att_df = load_local_attendance_log()
     att_pen = {}
     cutoff = datetime.date.today() - datetime.timedelta(days=30)
     if att_df is not None and not att_df.empty and "Driver Name" in att_df.columns:
@@ -261,7 +264,7 @@ def _get_smart_backfill_options(
 def _render_scheduled_not_routed_alert(
     today_sch_df, routed_names, drivers_df, week_key_label, active_user="Dispatcher"
 ):
-    """Renders the morning 'Scheduled but Not Routed' banner, table, and 1-click Call-Out/NCNS logger."""
+    """Renders the morning 'Scheduled but Not Routed' banner, table, and 1-click Call-Out/NCNS/Late logger."""
     if today_sch_df is None or today_sch_df.empty:
         return
 
@@ -299,7 +302,7 @@ def _render_scheduled_not_routed_alert(
                     f" {', '.join(routed_unscheduled)}"
                 )
 
-            # Quick Morning Attendance Logger (Call-Out / NCNS / Late)
+            # Quick Morning Attendance Logger (Call-Out / NCNS / Late) -> Appends to Master Driver Directory & Attendance
             st.markdown("##### 🚨 Log Morning Call-Out / No-Call No-Show / Late")
             unrouted_names = (
                 unrouted_df["Driver Name"].dropna().astype(str).str.strip().tolist()
@@ -311,7 +314,23 @@ def _render_scheduled_not_routed_alert(
                 if "Driver Name" in today_sch_df.columns
                 else []
             )
-            att_choices = list(dict.fromkeys(unrouted_names + all_sched_names))
+            dir_names = (
+                drivers_df["Driver Name"].dropna().astype(str).str.strip().tolist()
+                if drivers_df is not None
+                and not drivers_df.empty
+                and "Driver Name" in drivers_df.columns
+                else []
+            )
+            att_choices = list(dict.fromkeys(unrouted_names + all_sched_names + dir_names))
+
+            morning_status_options = [
+                "No-Call / No-Show",
+                "Call-Out (Unexcused)",
+                "Call-Out (Excused)",
+                "Late Arrival (< 15 mins)",
+                "Late Arrival (15+ mins)",
+                "VTO / Excused (Schedule Off Only)",
+            ]
 
             if att_choices:
                 ac1, ac2, ac3, ac4 = st.columns([1.4, 1.2, 1.4, 1])
@@ -324,13 +343,7 @@ def _render_scheduled_not_routed_alert(
                 with ac2:
                     att_type = st.selectbox(
                         "Status",
-                        options=[
-                            "No-Call No-Show (NCNS)",
-                            "Call-Out (<2 hrs notice)",
-                            "Call-Out (>2 hrs notice)",
-                            "Late Arrival",
-                            "VTO / Excused",
-                        ],
+                        options=morning_status_options,
                         key="morning_att_type_sel",
                     )
                 with ac3:
@@ -341,21 +354,33 @@ def _render_scheduled_not_routed_alert(
                     )
                 with ac4:
                     st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-                    if st.button("📝 Log Attendance", type="primary", use_container_width=True):
-                        save_driver_attendance(
-                            driver_name=att_driver,
-                            infraction_type=att_type,
-                            logged_by=active_user,
-                            notes=att_notes,
-                        )
+                    if st.button(
+                        "📝 Log Attendance",
+                        type="primary",
+                        use_container_width=True,
+                        key="morning_att_submit_btn",
+                    ):
+                        # Append directly to Master Driver Directory & Attendance record
+                        if att_type != "VTO / Excused (Schedule Off Only)":
+                            updated_att = save_driver_attendance(
+                                driver_name=att_driver,
+                                infraction_type=att_type,
+                                logged_by=active_user,
+                                notes=att_notes,
+                            )
+                            st.session_state["attendance_log_df"] = updated_att
+
                         # If Call-Out, NCNS, or VTO, flip today's schedule cell to Off
-                        if any(k in att_type for k in ["NCNS", "Call-Out", "VTO"]):
+                        if any(k in att_type for k in ["No-Show", "Call-Out", "VTO"]):
                             curr_yr, curr_wk = get_current_amazon_week_info()
                             today_col = _get_today_col_in_schedule(today_sch_df)
                             if today_col:
                                 updated_sch = today_sch_df.copy()
                                 mask = (
-                                    updated_sch["Driver Name"].astype(str).str.strip().str.lower()
+                                    updated_sch["Driver Name"]
+                                    .astype(str)
+                                    .str.strip()
+                                    .str.lower()
                                     == att_driver.strip().lower()
                                 )
                                 if mask.any():
@@ -369,7 +394,10 @@ def _render_scheduled_not_routed_alert(
                             f"Logged attendance '{att_type}' for {att_driver}. Notes: {att_notes}",
                             username=active_user,
                         )
-                        st.toast(f"Logged {att_type} for {att_driver}!", icon="🚨")
+                        st.toast(
+                            f"Logged {att_type} for {att_driver} & updated Attendance Record!",
+                            icon="🚨",
+                        )
                         st.rerun()
 
 
@@ -748,13 +776,7 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
 
                             log_dropout_reason = st.selectbox(
                                 "Replaced Driver Reason (Optional Log)",
-                                options=[
-                                    "No Attendance Log (Swap Only)",
-                                    "No-Call No-Show (NCNS)",
-                                    "Call-Out (<2 hrs notice)",
-                                    "Call-Out (>2 hrs notice)",
-                                    "VTO / Excused",
-                                ],
+                                options=["No Attendance Log (Swap Only)"] + INFRACTION_TYPES,
                                 key="swap_att_reason",
                             )
 
@@ -769,12 +791,13 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
                                         and old_driver
                                         and old_driver.upper() != "UNASSIGNED"
                                     ):
-                                        save_driver_attendance(
+                                        updated_att = save_driver_attendance(
                                             driver_name=old_driver,
                                             infraction_type=log_dropout_reason,
                                             logged_by=active_user,
                                             notes=f"Replaced by {chosen_reserve} on Route {roster_df.at[target_idx, 'Route']}",
                                         )
+                                        st.session_state["attendance_log_df"] = updated_att
 
                                     log_dispatch_action(
                                         f"Swapped driver '{old_driver}' with '{chosen_reserve}' on row"
