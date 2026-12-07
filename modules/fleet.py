@@ -1,88 +1,4 @@
-from difflib import SequenceMatcher
-import re
 import pandas as pd
-
-
-def normalize_person_name(name_str) -> str:
-    """Normalizes a person's name to 'first last' lowercase alphabetic tokens."""
-    if pd.isna(name_str) or not str(name_str).strip():
-        return ""
-    s = str(name_str).strip().lower()
-    if "," in s:
-        parts = [p.strip() for p in s.split(",", 1)]
-        if len(parts) == 2:
-            s = f"{parts[1]} {parts[0]}"
-    s = re.sub(r"[^a-z\s]", "", s)
-    tokens = s.split()
-    if not tokens:
-        return ""
-    if len(tokens) == 1:
-        return tokens[0]
-    return f"{tokens[0]} {tokens[-1]}"
-
-
-def resolve_canonical_driver_name(
-    raw_name: str,
-    drivers_df: pd.DataFrame,
-    transporter_id: str = "",
-    threshold: float = 0.85,
-) -> str:
-    """
-    Resolves a Cortex or imported driver name (which may contain middle names)
-    to the canonical 'Driver Name' stored in master_drivers.xlsx.
-    Falls back to the cleaned input string if no match is found.
-    """
-    clean_raw = re.sub(r"\s+", " ", str(raw_name)).strip() if pd.notna(raw_name) else ""
-    if not clean_raw or clean_raw.lower() in ["nan", "none", "null", "unassigned"]:
-        return clean_raw
-
-    if (
-        drivers_df is None
-        or drivers_df.empty
-        or "Driver Name" not in drivers_df.columns
-    ):
-        return clean_raw
-
-    # 1. Match by Transporter ID first if provided
-    clean_tid = str(transporter_id).strip().upper() if pd.notna(transporter_id) else ""
-    if clean_tid and "Transporter ID" in drivers_df.columns:
-        tid_match = drivers_df[
-            drivers_df["Transporter ID"].astype(str).str.strip().str.upper() == clean_tid
-        ]
-        if not tid_match.empty:
-            return str(tid_match.iloc[0]["Driver Name"]).strip()
-
-    known_names = [
-        str(n).strip()
-        for n in drivers_df["Driver Name"].dropna().unique()
-        if str(n).strip()
-    ]
-
-    # 2. Exact case-insensitive match
-    raw_lower = clean_raw.lower()
-    for kn in known_names:
-        if kn.lower() == raw_lower:
-            return kn
-
-    # 3. Canonical first+last token match (strips middle names from Cortex)
-    raw_norm = normalize_person_name(clean_raw)
-    if raw_norm:
-        for kn in known_names:
-            if normalize_person_name(kn) == raw_norm:
-                return kn
-
-        # 4. Fuzzy similarity fallback
-        best_name = None
-        best_score = 0.0
-        for kn in known_names:
-            score = SequenceMatcher(None, raw_norm, normalize_person_name(kn)).ratio()
-            if score >= threshold and score > best_score:
-                best_score = score
-                best_name = kn
-        if best_name:
-            return best_name
-
-    return clean_raw
 
 
 def process_fleet_data(vans_df):
@@ -92,6 +8,7 @@ def process_fleet_data(vans_df):
 
     df = vans_df.copy()
 
+    # Identify source columns flexibly
     bumper_col = next(
         (c for c in df.columns if str(c).strip().lower() in ["bumper #", "bumper", "vehiclename", "van bumper"]),
         df.columns[0],
@@ -162,9 +79,13 @@ def process_phone_data(phones_df):
     status_col = next((c for c in df.columns if "status" in str(c).lower()), None)
 
     def clean_val(val):
+        if pd.isna(val):
+            return ""
         s = str(val).strip()
         if s.endswith(".0"):
             s = s[:-2]
+        if s.upper() in ["NAN", "NONE", "NAT"]:
+            return ""
         return s
 
     df["device_clean"] = df[device_col].apply(clean_val)
