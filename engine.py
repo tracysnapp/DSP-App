@@ -4,6 +4,10 @@ import json
 import logging
 import os
 import tempfile
+import time
+from zoneinfo import ZoneInfo
+
+from google.api_core.exceptions import PreconditionFailed
 from google.cloud import storage
 import pandas as pd
 import streamlit as st
@@ -13,6 +17,22 @@ try:
     load_dotenv(override=False)
 except ImportError:
     pass
+
+# ---------------------------------------------------------
+# TIMEZONE HELPERS (STATION DDK6 / ENTERPRISE - CENTRAL TIME)
+# ---------------------------------------------------------
+LOCAL_TZ = ZoneInfo("America/Chicago")
+
+
+def get_local_now() -> datetime.datetime:
+    """Returns timezone-aware current datetime in America/Chicago."""
+    return datetime.datetime.now(LOCAL_TZ)
+
+
+def get_local_today() -> datetime.date:
+    """Returns current calendar date in America/Chicago."""
+    return get_local_now().date()
+
 
 # ---------------------------------------------------------
 # CONFIGURATION & STORAGE ABSTRACTION
@@ -47,6 +67,8 @@ ADMIN_USER = os.getenv("ADMIN_USER", "admin")
 ADMIN_PASS = os.getenv("ADMIN_PASS")
 DISPATCH_USER = os.getenv("DISPATCH_USER", "dispatch")
 DISPATCH_PASS = os.getenv("DISPATCH_PASS")
+APP_ACCESS_PIN = os.getenv("APP_ACCESS_PIN", "").strip()
+REQUIRE_LOGIN = os.getenv("REQUIRE_LOGIN", "false").strip().lower() in ("1", "true", "yes")
 
 USER_CREDENTIALS = {
     ADMIN_USER: {
@@ -64,23 +86,43 @@ USER_CREDENTIALS = {
 # ---------------------------------------------------------
 # LOGGING SETUP
 # ---------------------------------------------------------
-logging.basicConfig(
-    filename=LOG_FILE_PATH if STORAGE_MODE == "LOCAL" else None,
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] (User: %(user)s) - %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
+class LocalTimeFormatter(logging.Formatter):
+    def formatTime(self, record, datefmt=None):
+        dt = datetime.datetime.fromtimestamp(record.created, tz=LOCAL_TZ)
+        if datefmt:
+            return dt.strftime(datefmt)
+        return dt.isoformat()
+
+
+_handler = (
+    logging.FileHandler(LOG_FILE_PATH)
+    if STORAGE_MODE == "LOCAL"
+    else logging.StreamHandler()
 )
+_handler.setFormatter(
+    LocalTimeFormatter(
+        fmt="%(asctime)s [%(levelname)s] (User: %(user)s) - %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+)
+_root_logger = logging.getLogger("DispatchAudit")
+_root_logger.setLevel(logging.INFO)
+if not _root_logger.handlers:
+    _root_logger.addHandler(_handler)
 
 
 def log_dispatch_action(action_msg, username="System"):
-    """Logs dispatch operations to console/disk auditing logs."""
-    logger = logging.getLogger("DispatchAudit")
-    logger.info(action_msg, extra={"user": username or "System"})
+    """Logs dispatch operations with Central Time timestamps."""
+    _root_logger.info(action_msg, extra={"user": username or "System"})
 
 
 # ---------------------------------------------------------
-# GOOGLE CLOUD STORAGE HELPERS
+# GOOGLE CLOUD STORAGE HELPERS WITH OPTIMISTIC LOCKING
 # ---------------------------------------------------------
+class ConcurrentWriteError(Exception):
+    """Raised when a GCS object was modified by another session before save."""
+
+
 @st.cache_resource
 def get_gcs_client():
     return storage.Client()
@@ -91,53 +133,112 @@ def get_gcs_bucket():
     return client.bucket(GCS_BUCKET_NAME)
 
 
+def _record_blob_generation(blob_path: str, generation):
+    try:
+        if "gcs_generations" not in st.session_state:
+            st.session_state["gcs_generations"] = {}
+        st.session_state["gcs_generations"][blob_path] = generation
+    except Exception:
+        pass
+
+
+def _get_recorded_generation(blob_path: str):
+    try:
+        return st.session_state.get("gcs_generations", {}).get(blob_path)
+    except Exception:
+        return None
+
+
 def read_gcs_dataframe(blob_path: str) -> pd.DataFrame:
     try:
         bucket = get_gcs_bucket()
         blob = bucket.blob(blob_path)
         if not blob.exists():
+            _record_blob_generation(blob_path, 0)
             return pd.DataFrame()
 
+        blob.reload()
+        _record_blob_generation(blob_path, blob.generation)
         content = blob.download_as_bytes()
         buffer = io.BytesIO(content)
         if blob_path.endswith((".xlsx", ".xls")):
             return pd.read_excel(buffer)
-        else:
-            return pd.read_csv(buffer)
+        return pd.read_csv(buffer)
     except Exception as e:
         print(f"Error reading {blob_path} from GCS: {e}")
         return pd.DataFrame()
 
 
-def save_gcs_dataframe(df: pd.DataFrame, blob_path: str):
+def save_gcs_dataframe(
+    df: pd.DataFrame,
+    blob_path: str,
+    if_generation_match=None,
+) -> bool:
     if df is None:
-        return
+        return False
+
+    bucket = get_gcs_bucket()
+    blob = bucket.blob(blob_path)
+    buffer = io.BytesIO()
+
+    if blob_path.endswith((".xlsx", ".xls")):
+        with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+            df.to_excel(writer, index=False)
+        content_type = (
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+    else:
+        df.to_csv(buffer, index=False)
+        content_type = "text/csv"
+
+    upload_kwargs = {"content_type": content_type}
+    if if_generation_match is not None:
+        upload_kwargs["if_generation_match"] = if_generation_match
 
     try:
-        bucket = get_gcs_bucket()
-        blob = bucket.blob(blob_path)
-        buffer = io.BytesIO()
-
-        if blob_path.endswith((".xlsx", ".xls")):
-            with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-                df.to_excel(writer, index=False)
-            content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        else:
-            df.to_csv(buffer, index=False)
-            content_type = "text/csv"
-
-        blob.upload_from_string(buffer.getvalue(), content_type=content_type)
-    except Exception as e:
-        print(f"Error saving {blob_path} to GCS: {e}")
+        blob.upload_from_string(buffer.getvalue(), **upload_kwargs)
+        blob.reload()
+        _record_blob_generation(blob_path, blob.generation)
+        return True
+    except PreconditionFailed as e:
+        raise ConcurrentWriteError(
+            f"Another user updated '{blob_path}' while you were editing."
+        ) from e
 
 
-def safe_save_dataframe(df, file_path, allow_empty=False):
+def safe_save_dataframe(
+    df,
+    file_path,
+    allow_empty=False,
+    enforce_generation=False,
+) -> bool:
+    """
+    Saves a DataFrame to GCS or local disk.
+    Returns True on success, False on failure (surfacing errors in Streamlit UI).
+    """
     if df is None or (df.empty and not allow_empty):
-        return
+        return False
 
     if STORAGE_MODE == "CLOUD":
-        save_gcs_dataframe(df, file_path)
-        return
+        gen = _get_recorded_generation(file_path) if enforce_generation else None
+        try:
+            return save_gcs_dataframe(df, file_path, if_generation_match=gen)
+        except ConcurrentWriteError as cw_err:
+            try:
+                st.error(
+                    f"⚠️ Save conflict on `{file_path}`: {cw_err} "
+                    "Click **Sync Cloud** in the sidebar to load the latest version before saving."
+                )
+            except Exception:
+                pass
+            return False
+        except Exception as e:
+            print(f"Error saving {file_path} to GCS: {e}")
+            try:
+                st.error(f"❌ Cloud save failed for `{file_path}`: {e}")
+            except Exception:
+                pass
+            return False
 
     dir_name = os.path.dirname(file_path)
     if dir_name and not os.path.exists(dir_name):
@@ -155,10 +256,15 @@ def safe_save_dataframe(df, file_path, allow_empty=False):
         else:
             df.to_csv(tmp_path, index=False)
         os.replace(tmp_path, file_path)
+        return True
     except Exception as e:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
-        raise e
+        try:
+            st.error(f"❌ Local save failed for `{file_path}`: {e}")
+        except Exception:
+            pass
+        return False
 
 
 def load_dataframe_auto(file_path: str) -> pd.DataFrame:
@@ -166,11 +272,14 @@ def load_dataframe_auto(file_path: str) -> pd.DataFrame:
         return read_gcs_dataframe(file_path)
 
     if os.path.exists(file_path):
-        return (
-            pd.read_excel(file_path)
-            if file_path.endswith((".xlsx", ".xls"))
-            else pd.read_csv(file_path)
-        )
+        try:
+            return (
+                pd.read_excel(file_path)
+                if file_path.endswith((".xlsx", ".xls"))
+                else pd.read_csv(file_path)
+            )
+        except Exception as e:
+            print(f"Error reading local file {file_path}: {e}")
     return pd.DataFrame()
 
 
@@ -180,7 +289,10 @@ def load_json_auto(file_path: str) -> dict:
             bucket = get_gcs_bucket()
             blob = bucket.blob(file_path)
             if not blob.exists():
+                _record_blob_generation(file_path, 0)
                 return {}
+            blob.reload()
+            _record_blob_generation(file_path, blob.generation)
             return json.loads(blob.download_as_text())
         except Exception as e:
             print(f"Error reading JSON {file_path} from GCS: {e}")
@@ -195,23 +307,43 @@ def load_json_auto(file_path: str) -> dict:
     return {}
 
 
-def save_json_auto(data: dict, file_path: str):
+def save_json_auto(data: dict, file_path: str, enforce_generation=False) -> bool:
     if STORAGE_MODE == "CLOUD":
         try:
             bucket = get_gcs_bucket()
             blob = bucket.blob(file_path)
-            blob.upload_from_string(
-                json.dumps(data, indent=2), content_type="application/json"
-            )
+            upload_kwargs = {"content_type": "application/json"}
+            if enforce_generation:
+                gen = _get_recorded_generation(file_path)
+                if gen is not None:
+                    upload_kwargs["if_generation_match"] = gen
+            blob.upload_from_string(json.dumps(data, indent=2), **upload_kwargs)
+            blob.reload()
+            _record_blob_generation(file_path, blob.generation)
+            return True
+        except PreconditionFailed:
+            try:
+                st.error(
+                    f"⚠️ Save conflict on `{file_path}`: another user updated it. "
+                    "Click **Sync Cloud** to refresh."
+                )
+            except Exception:
+                pass
+            return False
         except Exception as e:
             print(f"Error saving JSON {file_path} to GCS: {e}")
-        return
+            try:
+                st.error(f"❌ Cloud save failed for `{file_path}`: {e}")
+            except Exception:
+                pass
+            return False
 
     dir_name = os.path.dirname(file_path)
     if dir_name and not os.path.exists(dir_name):
         os.makedirs(dir_name, exist_ok=True)
     with open(file_path, "w") as f:
         json.dump(data, f, indent=2)
+    return True
 
 
 # ---------------------------------------------------------
@@ -236,6 +368,12 @@ def authenticate_user(username, password):
     return False, None, None
 
 
+def verify_access_pin(pin_input: str) -> bool:
+    if not APP_ACCESS_PIN:
+        return True
+    return str(pin_input).strip() == APP_ACCESS_PIN
+
+
 def ensure_history_dir():
     if STORAGE_MODE == "LOCAL" and not os.path.exists(HISTORY_DIR):
         os.makedirs(HISTORY_DIR, exist_ok=True)
@@ -255,7 +393,7 @@ def cleanup_old_snapshots(days_to_keep=30):
                 if blob.name.endswith(".xlsx") and (
                     "roster_" in blob.name or "closing_checklist_" in blob.name
                 ):
-                    if blob.updated < cutoff:
+                    if blob.updated and blob.updated < cutoff:
                         blob.delete()
         except Exception as e:
             print(f"Error cleaning up GCS snapshots: {e}")
@@ -278,22 +416,23 @@ def cleanup_old_snapshots(days_to_keep=30):
                         print(f"Error purging old local snapshot {filename}: {e}")
 
 
-def save_snapshot_file(roster_df, filename):
+def save_snapshot_file(roster_df, filename) -> bool:
     if roster_df is None or roster_df.empty:
-        return
+        return False
 
     blob_path = f"{HISTORY_DIR}/{filename}"
-    safe_save_dataframe(roster_df, blob_path)
+    return safe_save_dataframe(roster_df, blob_path)
 
 
-def save_daily_closing_checklist(closing_df):
+def save_daily_closing_checklist(closing_df) -> bool:
     if closing_df is None or closing_df.empty:
-        return
+        return False
 
-    safe_save_dataframe(closing_df, CLOSING_CHECKLIST_PATH)
-    date_stamp = pd.Timestamp.now().strftime("%Y-%m-%d")
+    ok = safe_save_dataframe(closing_df, CLOSING_CHECKLIST_PATH)
+    date_stamp = get_local_now().strftime("%Y-%m-%d")
     snapshot_fname = f"closing_checklist_{date_stamp}.xlsx"
     save_snapshot_file(closing_df, snapshot_fname)
+    return ok
 
 
 def list_snapshot_files():
@@ -380,7 +519,7 @@ def update_van_last_driven(van_bumper, activity_date=None):
         return
 
     if activity_date is None:
-        activity_date = datetime.date.today().strftime("%Y-%m-%d")
+        activity_date = get_local_today().strftime("%Y-%m-%d")
 
     fleet_df = load_dataframe_auto(MASTER_FLEET_PATH)
     if fleet_df is not None and not fleet_df.empty:
@@ -413,13 +552,11 @@ def update_van_last_driven(van_bumper, activity_date=None):
         )
         if mask.any():
             fleet_df.loc[mask, date_col] = activity_date
-            safe_save_dataframe(fleet_df, MASTER_FLEET_PATH)
-
-            load_local_fleet.clear()
-            get_van_last_driven_dict.clear()
-
-            if "fleet_df" in st.session_state:
-                st.session_state["fleet_df"] = load_local_fleet()
+            if safe_save_dataframe(fleet_df, MASTER_FLEET_PATH, enforce_generation=True):
+                load_local_fleet.clear()
+                get_van_last_driven_dict.clear()
+                if "fleet_df" in st.session_state:
+                    st.session_state["fleet_df"] = load_local_fleet()
 
 
 def update_vans_last_driven_bulk(van_bumpers, activity_date=None):
@@ -441,7 +578,7 @@ def update_vans_last_driven_bulk(van_bumpers, activity_date=None):
         return
 
     if activity_date is None:
-        activity_date = datetime.date.today().strftime("%Y-%m-%d")
+        activity_date = get_local_today().strftime("%Y-%m-%d")
 
     fleet_df = load_dataframe_auto(MASTER_FLEET_PATH)
     if fleet_df is None or fleet_df.empty:
@@ -480,11 +617,11 @@ def update_vans_last_driven_bulk(van_bumpers, activity_date=None):
     mask = norm_series.isin(clean_bumpers)
     if mask.any():
         fleet_df.loc[mask, date_col] = activity_date
-        safe_save_dataframe(fleet_df, MASTER_FLEET_PATH)
-        load_local_fleet.clear()
-        get_van_last_driven_dict.clear()
-        if "fleet_df" in st.session_state:
-            st.session_state["fleet_df"] = load_local_fleet()
+        if safe_save_dataframe(fleet_df, MASTER_FLEET_PATH, enforce_generation=True):
+            load_local_fleet.clear()
+            get_van_last_driven_dict.clear()
+            if "fleet_df" in st.session_state:
+                st.session_state["fleet_df"] = load_local_fleet()
 
 
 def process_access_data(access_df):
@@ -529,38 +666,38 @@ def process_access_data(access_df):
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def load_local_fleet():
+def load_local_fleet() -> pd.DataFrame:
     df = load_dataframe_auto(MASTER_FLEET_PATH)
     if not df.empty:
         try:
             from modules.fleet import process_fleet_data
             return process_fleet_data(df).copy()
-        except Exception:
-            pass
-    return None
+        except Exception as e:
+            print(f"Error processing fleet data: {e}")
+    return pd.DataFrame()
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def load_local_phones():
+def load_local_phones() -> pd.DataFrame:
     df = load_dataframe_auto(MASTER_PHONES_PATH)
     if not df.empty:
         try:
             from modules.fleet import process_phone_data
             return process_phone_data(df).copy()
-        except Exception:
-            pass
-    return None
+        except Exception as e:
+            print(f"Error processing phone data: {e}")
+    return pd.DataFrame()
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def load_local_drivers():
+def load_local_drivers() -> pd.DataFrame:
     df = load_dataframe_auto(MASTER_DRIVERS_PATH)
     if not df.empty:
         try:
             from modules.fleet import process_driver_data
             return process_driver_data(df).copy()
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"Error processing driver data: {e}")
     return pd.DataFrame(
         columns=[
             "Driver Name",
@@ -627,11 +764,12 @@ def load_local_schedule(year: int = None, week_num: int = None):
     return empty_df
 
 
-def save_weekly_schedule_to_storage(df: pd.DataFrame, year: int, week_num: int):
+def save_weekly_schedule_to_storage(df: pd.DataFrame, year: int, week_num: int) -> bool:
     if df is None or df.empty or year is None or week_num is None:
-        return
-    safe_save_dataframe(df, get_week_schedule_path(year, week_num))
+        return False
+    ok = safe_save_dataframe(df, get_week_schedule_path(year, week_num))
     load_local_schedule.clear()
+    return ok
 
 
 # ---------------------------------------------------------
@@ -660,22 +798,17 @@ def load_1730_roster_from_storage(target_date_iso: str) -> pd.DataFrame:
     return pd.DataFrame()
 
 
-def save_1730_roster_to_storage(plan_df: pd.DataFrame, target_date_iso: str):
+def save_1730_roster_to_storage(plan_df: pd.DataFrame, target_date_iso: str) -> bool:
     if plan_df is None or plan_df.empty or not target_date_iso:
-        return
-    safe_save_dataframe(plan_df, get_1730_roster_path(target_date_iso))
+        return False
+    ok = safe_save_dataframe(plan_df, get_1730_roster_path(target_date_iso))
     load_1730_roster_from_storage.clear()
+    return ok
 
 
 @st.cache_data(ttl=60, show_spinner=False)
 def load_long_range_pto_storage() -> pd.DataFrame:
     df = load_dataframe_auto(LONG_RANGE_PTO_PATH)
-    if df.empty and os.path.exists("data/long_range_pto.csv"):
-        try:
-            df = pd.read_csv("data/long_range_pto.csv")
-        except Exception:
-            df = pd.DataFrame()
-
     if not df.empty:
         for col in df.columns:
             df[col] = (
@@ -697,7 +830,7 @@ def load_long_range_pto_storage() -> pd.DataFrame:
     )
 
 
-def save_long_range_pto_storage(df: pd.DataFrame):
+def save_long_range_pto_storage(df: pd.DataFrame) -> bool:
     clean_df = df.copy()
     for col in clean_df.columns:
         clean_df[col] = (
@@ -706,25 +839,23 @@ def save_long_range_pto_storage(df: pd.DataFrame):
             .astype(str)
             .replace(["nan", "NaN", "None", "<NA>"], "")
         )
-    safe_save_dataframe(clean_df, LONG_RANGE_PTO_PATH, allow_empty=True)
+    ok = safe_save_dataframe(
+        clean_df, LONG_RANGE_PTO_PATH, allow_empty=True, enforce_generation=True
+    )
     load_long_range_pto_storage.clear()
+    return ok
 
 
 @st.cache_data(ttl=60, show_spinner=False)
 def load_weekly_targets_storage() -> dict:
     data = load_json_auto(WEEKLY_TARGETS_PATH)
-    if not data and os.path.exists("data/weekly_targets.json"):
-        try:
-            with open("data/weekly_targets.json", "r") as f:
-                data = json.load(f)
-        except Exception:
-            data = {}
     return data if isinstance(data, dict) else {}
 
 
-def save_weekly_targets_storage(targets_dict: dict):
-    save_json_auto(targets_dict, WEEKLY_TARGETS_PATH)
+def save_weekly_targets_storage(targets_dict: dict) -> bool:
+    ok = save_json_auto(targets_dict, WEEKLY_TARGETS_PATH, enforce_generation=True)
     load_weekly_targets_storage.clear()
+    return ok
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -733,19 +864,20 @@ def load_standing_schedules_storage() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def save_standing_schedules_storage(rules_dict: dict):
-    save_json_auto(rules_dict, STANDING_SCHEDULES_PATH)
+def save_standing_schedules_storage(rules_dict: dict) -> bool:
+    ok = save_json_auto(rules_dict, STANDING_SCHEDULES_PATH, enforce_generation=True)
     load_standing_schedules_storage.clear()
+    return ok
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def load_local_scorecards():
+def load_local_scorecards() -> pd.DataFrame:
     df = load_dataframe_auto(SCORECARDS_PATH)
     return df.copy() if not df.empty else pd.DataFrame()
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def load_local_access_codes():
+def load_local_access_codes() -> pd.DataFrame:
     df = load_dataframe_auto(ACCESS_CODES_PATH)
     if not df.empty:
         try:
@@ -755,11 +887,57 @@ def load_local_access_codes():
     return pd.DataFrame(columns=["Location", "Code", "Special Instructions"])
 
 
-def save_access_codes_storage(df: pd.DataFrame):
+def save_access_codes_storage(df: pd.DataFrame) -> bool:
     clean_df = process_access_data(df)
-    safe_save_dataframe(clean_df, ACCESS_CODES_PATH, allow_empty=True)
-    load_local_access_codes.clear()
-    st.session_state["access_df"] = clean_df
+    ok = safe_save_dataframe(
+        clean_df, ACCESS_CODES_PATH, allow_empty=True, enforce_generation=True
+    )
+    if ok:
+        load_local_access_codes.clear()
+        st.session_state["access_df"] = clean_df
+    return ok
+
+
+# ---------------------------------------------------------
+# ATOMIC APPEND HELPER FOR CONCURRENT LOGS
+# ---------------------------------------------------------
+def _append_record_with_retry(
+    file_path: str,
+    columns: list,
+    new_record: dict,
+    max_retries: int = 3,
+) -> pd.DataFrame:
+    """
+    Re-reads the latest GCS object right before appending and uses GCS
+    generation preconditions with automatic retry so concurrent log entries
+    from multiple dispatchers are never overwritten.
+    """
+    for attempt in range(max_retries):
+        current_df = load_dataframe_auto(file_path)
+        if current_df.empty:
+            current_df = pd.DataFrame(columns=columns)
+
+        updated_df = pd.concat(
+            [current_df, pd.DataFrame([new_record])], ignore_index=True
+        )
+
+        if STORAGE_MODE != "CLOUD":
+            safe_save_dataframe(updated_df, file_path, allow_empty=True)
+            return updated_df
+
+        gen = _get_recorded_generation(file_path)
+        try:
+            save_gcs_dataframe(updated_df, file_path, if_generation_match=gen)
+            return updated_df
+        except ConcurrentWriteError:
+            if attempt == max_retries - 1:
+                st.error(
+                    f"⚠️ High concurrency on `{file_path}`. Please submit again."
+                )
+                return current_df
+            time.sleep(0.25 * (attempt + 1))
+
+    return load_dataframe_auto(file_path)
 
 
 # ---------------------------------------------------------
@@ -790,15 +968,13 @@ def save_driver_attendance(
     notes="",
     incident_date=None,
 ):
-    att_df = load_local_attendance_log()
     if incident_date is None:
-        date_str = datetime.date.today().strftime("%Y-%m-%d")
+        date_str = get_local_today().strftime("%Y-%m-%d")
     elif isinstance(incident_date, (datetime.date, datetime.datetime, pd.Timestamp)):
         date_str = pd.to_datetime(incident_date).strftime("%Y-%m-%d")
     else:
         date_str = str(incident_date).strip()
 
-    # Match canonical Driver Name from Master Driver Directory if available
     canonical_name = str(driver_name).strip()
     drivers_df = st.session_state.get("drivers_df")
     if drivers_df is None or drivers_df.empty:
@@ -822,20 +998,25 @@ def save_driver_attendance(
         "Logged By": str(logged_by).strip(),
         "Notes": str(notes).strip(),
     }
-    updated_df = pd.concat([att_df, pd.DataFrame([new_record])], ignore_index=True)
-    safe_save_dataframe(updated_df, ATTENDANCE_LOG_PATH, allow_empty=True)
+    updated_df = _append_record_with_retry(
+        ATTENDANCE_LOG_PATH,
+        ["Date", "Driver Name", "Infraction Type", "Logged By", "Notes"],
+        new_record,
+    )
     load_local_attendance_log.clear()
     st.session_state["attendance_log_df"] = updated_df
     return updated_df
 
 
 def delete_driver_attendance(row_idx):
-    att_df = load_local_attendance_log()
+    att_df = load_dataframe_auto(ATTENDANCE_LOG_PATH)
     if att_df is not None and not att_df.empty and 0 <= row_idx < len(att_df):
         att_df = att_df.drop(index=row_idx).reset_index(drop=True)
-        safe_save_dataframe(att_df, ATTENDANCE_LOG_PATH, allow_empty=True)
-        load_local_attendance_log.clear()
-        st.session_state["attendance_log_df"] = att_df
+        if safe_save_dataframe(
+            att_df, ATTENDANCE_LOG_PATH, allow_empty=True, enforce_generation=True
+        ):
+            load_local_attendance_log.clear()
+            st.session_state["attendance_log_df"] = att_df
     return att_df
 
 
@@ -872,9 +1053,8 @@ def save_driver_incident(
     logged_by,
     notes,
 ):
-    incidents_df = load_local_incidents_log()
     new_record = {
-        "Date": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M"),
+        "Date": get_local_now().strftime("%Y-%m-%d %H:%M"),
         "Driver Name": str(driver_name).strip(),
         "Severity": str(severity).strip(),
         "Category": str(category).strip(),
@@ -883,11 +1063,22 @@ def save_driver_incident(
         "Logged By": str(logged_by).strip(),
         "Notes": str(notes).strip(),
     }
-    updated_df = pd.concat(
-        [incidents_df, pd.DataFrame([new_record])], ignore_index=True
+    updated_df = _append_record_with_retry(
+        INCIDENTS_LOG_PATH,
+        [
+            "Date",
+            "Driver Name",
+            "Severity",
+            "Category",
+            "Infraction / Detail",
+            "Van Bumper",
+            "Logged By",
+            "Notes",
+        ],
+        new_record,
     )
-    safe_save_dataframe(updated_df, INCIDENTS_LOG_PATH)
     load_local_incidents_log.clear()
+    st.session_state["incidents_log_df"] = updated_df
     return updated_df
 
 
@@ -901,7 +1092,7 @@ def update_driver_incident(
     logged_by,
     notes,
 ):
-    incidents_df = load_local_incidents_log()
+    incidents_df = load_dataframe_auto(INCIDENTS_LOG_PATH)
     if incidents_df is not None and not incidents_df.empty and 0 <= row_idx < len(incidents_df):
         for col in incidents_df.columns:
             incidents_df[col] = incidents_df[col].astype(object)
@@ -914,17 +1105,23 @@ def update_driver_incident(
         incidents_df.loc[row_idx, "Logged By"] = str(logged_by).strip()
         incidents_df.loc[row_idx, "Notes"] = str(notes).strip()
 
-        safe_save_dataframe(incidents_df, INCIDENTS_LOG_PATH)
-        load_local_incidents_log.clear()
+        if safe_save_dataframe(
+            incidents_df, INCIDENTS_LOG_PATH, enforce_generation=True
+        ):
+            load_local_incidents_log.clear()
+            st.session_state["incidents_log_df"] = incidents_df
     return incidents_df
 
 
 def delete_driver_incident(row_idx):
-    incidents_df = load_local_incidents_log()
+    incidents_df = load_dataframe_auto(INCIDENTS_LOG_PATH)
     if incidents_df is not None and not incidents_df.empty and 0 <= row_idx < len(incidents_df):
         incidents_df = incidents_df.drop(index=row_idx).reset_index(drop=True)
-        safe_save_dataframe(incidents_df, INCIDENTS_LOG_PATH, allow_empty=True)
-        load_local_incidents_log.clear()
+        if safe_save_dataframe(
+            incidents_df, INCIDENTS_LOG_PATH, allow_empty=True, enforce_generation=True
+        ):
+            load_local_incidents_log.clear()
+            st.session_state["incidents_log_df"] = incidents_df
     return incidents_df
 
 
@@ -967,13 +1164,12 @@ def save_driver_rescue(
     notes,
     penalize_rescued=None,
 ):
-    rescues_df = load_local_rescues_log()
     if penalize_rescued is None:
         penalize_rescued = any(
             k in str(reason).lower() for k in ["behind on route", "behind", "slow"]
         )
     new_record = {
-        "Date": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M"),
+        "Date": get_local_now().strftime("%Y-%m-%d %H:%M"),
         "Rescued Driver": str(rescued_driver).strip(),
         "Rescuer Driver": str(rescuer_driver).strip(),
         "Rescuer Type": str(rescuer_type).strip(),
@@ -982,10 +1178,20 @@ def save_driver_rescue(
         "Logged By": str(logged_by).strip(),
         "Notes": str(notes).strip(),
     }
-    updated_df = pd.concat(
-        [rescues_df, pd.DataFrame([new_record])], ignore_index=True
+    updated_df = _append_record_with_retry(
+        RESCUES_LOG_PATH,
+        [
+            "Date",
+            "Rescued Driver",
+            "Rescuer Driver",
+            "Rescuer Type",
+            "Reason",
+            "Penalize Rescued",
+            "Logged By",
+            "Notes",
+        ],
+        new_record,
     )
-    safe_save_dataframe(updated_df, RESCUES_LOG_PATH)
     load_local_rescues_log.clear()
     return updated_df
 
@@ -1000,7 +1206,7 @@ def update_driver_rescue(
     notes,
     penalize_rescued=None,
 ):
-    rescues_df = load_local_rescues_log()
+    rescues_df = load_dataframe_auto(RESCUES_LOG_PATH)
     if rescues_df is not None and not rescues_df.empty and 0 <= row_idx < len(rescues_df):
         if penalize_rescued is None:
             penalize_rescued = any(
@@ -1017,15 +1223,19 @@ def update_driver_rescue(
         rescues_df.loc[row_idx, "Logged By"] = str(logged_by).strip()
         rescues_df.loc[row_idx, "Notes"] = str(notes).strip()
 
-        safe_save_dataframe(rescues_df, RESCUES_LOG_PATH)
-        load_local_rescues_log.clear()
+        if safe_save_dataframe(
+            rescues_df, RESCUES_LOG_PATH, enforce_generation=True
+        ):
+            load_local_rescues_log.clear()
     return rescues_df
 
 
 def delete_driver_rescue(row_idx):
-    rescues_df = load_local_rescues_log()
+    rescues_df = load_dataframe_auto(RESCUES_LOG_PATH)
     if rescues_df is not None and not rescues_df.empty and 0 <= row_idx < len(rescues_df):
         rescues_df = rescues_df.drop(index=row_idx).reset_index(drop=True)
-        safe_save_dataframe(rescues_df, RESCUES_LOG_PATH, allow_empty=True)
-        load_local_rescues_log.clear()
+        if safe_save_dataframe(
+            rescues_df, RESCUES_LOG_PATH, allow_empty=True, enforce_generation=True
+        ):
+            load_local_rescues_log.clear()
     return rescues_df
