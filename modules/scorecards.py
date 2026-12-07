@@ -1,19 +1,35 @@
-from difflib import SequenceMatcher
 import re
 import pandas as pd
+from difflib import SequenceMatcher
 from engine import (
     SCORECARDS_PATH,
     get_local_now,
-    load_dataframe_auto,
+    safe_save_dataframe,
     load_local_incidents_log,
     load_local_rescues_log,
-    safe_save_dataframe,
+    load_dataframe_auto,
 )
-from modules.fleet import normalize_person_name
 
 
 def normalize_name(name_str):
-    return normalize_person_name(name_str)
+    if pd.isna(name_str) or not str(name_str).strip():
+        return ""
+
+    s = str(name_str).strip().lower()
+    if "," in s:
+        parts = [p.strip() for p in s.split(",", 1)]
+        if len(parts) == 2:
+            s = f"{parts[1]} {parts[0]}"
+
+    s = re.sub(r"[^a-z\s]", "", s)
+    tokens = s.split()
+
+    if not tokens:
+        return ""
+    if len(tokens) == 1:
+        return tokens[0]
+
+    return f"{tokens[0]} {tokens[-1]}"
 
 
 def find_best_driver_match(target_key, available_keys, threshold=0.82):
@@ -337,7 +353,7 @@ def calculate_unified_scorecard(
         and "Severity" in incidents_df.columns
     ):
         inc_match_keys = list(incidents_df["Driver Name"].dropna().unique())
-        now_local = get_local_now().replace(tzinfo=None)
+        now_local = get_local_now().tz_localize(None)
 
         for idx, row in summary.iterrows():
             matched_inc_name = find_best_driver_match(row["Driver Name"], inc_match_keys, threshold=0.82)
@@ -387,7 +403,7 @@ def calculate_unified_scorecard(
                     summary.loc[idx, "Recognition_Eligible"] = False
                     summary.loc[idx, "Ineligibility_Reason"] = reason
 
-    # 7. Rescues Log Integration
+    # 7. Rescues Log Integration (Times Rescued vs Rescues Performed)
     rescues_df = load_local_rescues_log()
     if rescues_df is not None and not rescues_df.empty:
         for idx, row in summary.iterrows():
