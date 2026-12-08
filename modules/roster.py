@@ -2,7 +2,12 @@ from difflib import SequenceMatcher
 import re
 import pandas as pd
 from engine import get_local_now
-from modules.fleet import find_matching_phone, process_fleet_data, process_phone_data
+from modules.fleet import (
+    find_matching_phone,
+    process_fleet_data,
+    process_phone_data,
+    resolve_canonical_driver_name,
+)
 
 
 def _normalize_person_name(name_str):
@@ -243,7 +248,13 @@ def get_prioritized_reserve_drivers(
     return prioritized_options
 
 
-def run_auto_assignment(routes_df, vans_df, phones_df=None):
+def run_auto_assignment(
+    routes_df,
+    vans_df,
+    phones_df=None,
+    drivers_df=None,
+    **kwargs,
+):
     vans_df = process_fleet_data(vans_df)
     routes = routes_df.copy()
 
@@ -261,6 +272,10 @@ def run_auto_assignment(routes_df, vans_df, phones_df=None):
     driver_name_col = next(
         (c for c in routes.columns if "driver" in c.lower() and "name" in c.lower()),
         routes.columns[3] if len(routes.columns) > 3 else routes.columns[0],
+    )
+    transporter_id_col = next(
+        (c for c in routes.columns if "transporter" in c.lower()),
+        None,
     )
     dep_time_col = next(
         (c for c in routes.columns if "departure" in c.lower() and "time" in c.lower()),
@@ -336,7 +351,21 @@ def run_auto_assignment(routes_df, vans_df, phones_df=None):
     for idx, (_, route) in enumerate(routes.iterrows()):
         route_code = str(route[route_code_col]).strip() if pd.notna(route[route_code_col]) else ""
         raw_req_type = str(route[service_type_col]).strip() if pd.notna(route[service_type_col]) else ""
-        driver_name = str(route[driver_name_col]).strip() if pd.notna(route[driver_name_col]) else ""
+        raw_driver_name = str(route[driver_name_col]).strip() if pd.notna(route[driver_name_col]) else ""
+        raw_transporter_id = (
+            str(route[transporter_id_col]).strip()
+            if transporter_id_col and pd.notna(route[transporter_id_col])
+            else ""
+        )
+        driver_name = (
+            resolve_canonical_driver_name(
+                raw_driver_name,
+                drivers_df,
+                transporter_id=raw_transporter_id,
+            )
+            if drivers_df is not None and not drivers_df.empty
+            else raw_driver_name
+        )
         dep_time_raw = str(route[dep_time_col]).strip() if pd.notna(route[dep_time_col]) else ""
 
         req_type_clean = raw_req_type.upper()
