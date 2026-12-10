@@ -353,7 +353,7 @@ def calculate_unified_scorecard(
         and "Severity" in incidents_df.columns
     ):
         inc_match_keys = list(incidents_df["Driver Name"].dropna().unique())
-        now_local = get_local_now().tz_localize(None)
+        now_local = pd.Timestamp(get_local_now()).tz_localize(None)
 
         for idx, row in summary.iterrows():
             matched_inc_name = find_best_driver_match(row["Driver Name"], inc_match_keys, threshold=0.82)
@@ -379,6 +379,8 @@ def calculate_unified_scorecard(
 
                     inc_date = inc["Parsed_Date"]
                     if pd.notna(inc_date):
+                        if getattr(inc_date, "tzinfo", None) is not None:
+                            inc_date = inc_date.tz_localize(None)
                         diff_days = (now_local - inc_date).days
 
                         if "MINOR" in sev_str and diff_days <= 7:
