@@ -1,7 +1,16 @@
+import datetime
 from difflib import SequenceMatcher
 import re
 import pandas as pd
-from engine import get_local_now
+from engine import (
+    get_local_now,
+    get_local_today,
+    list_snapshot_files,
+    load_1730_roster_from_storage,
+    load_dataframe_auto,
+    load_snapshot_file,
+    HISTORY_DIR,
+)
 from modules.fleet import (
     find_matching_phone,
     process_fleet_data,
@@ -46,6 +55,226 @@ def _find_schedule_day_column(columns, day_prefix):
         (c for c in columns if str(c).strip().lower().startswith(prefix_lower)),
         None,
     )
+
+
+def _extract_actual_route_drivers_from_roster(roster_df) -> set:
+    """
+    Returns normalized person names of drivers who actually ran a solo route
+    (including morning call-out backfills), excluding dedicated S-/SWEEPER rows
+    and co-driver Helpers.
+    """
+    actual_drivers = set()
+    if roster_df is None or roster_df.empty or "Driver" not in roster_df.columns:
+        return actual_drivers
+
+    has_route_col = "Route" in roster_df.columns
+    for _, row in roster_df.iterrows():
+        drv = str(row.get("Driver", "")).strip()
+        if not drv or drv.lower() in ["nan", "none", "null", "unassigned", ""]:
+            continue
+        if has_route_col:
+            rt = str(row.get("Route", "")).strip().upper()
+            if rt.startswith("S-") or "SWEEPER" in rt:
+                continue
+        norm = _normalize_person_name(drv)
+        if norm:
+            actual_drivers.add(norm)
+    return actual_drivers
+
+
+def _extract_actual_route_drivers_from_closing(closing_df) -> set:
+    """
+    Returns normalized person names from a Closing Checklist who ran a solo van/route
+    (excluding rows explicitly tagged '(Helper)').
+    """
+    actual_drivers = set()
+    if closing_df is None or closing_df.empty or "Driver Name" not in closing_df.columns:
+        return actual_drivers
+
+    for _, row in closing_df.iterrows():
+        raw_name = str(row.get("Driver Name", "")).strip()
+        if not raw_name or raw_name.lower() in ["nan", "none", "null", ""]:
+            continue
+        if "(helper)" in raw_name.lower():
+            continue
+        norm = _normalize_person_name(raw_name)
+        if norm:
+            actual_drivers.add(norm)
+    return actual_drivers
+
+
+def get_driver_bounce_back_history(
+    target_date: datetime.date = None,
+    attendance_log_df: pd.DataFrame = None,
+    live_roster_df: pd.DataFrame = None,
+    lookback_days: int = 7,
+) -> dict:
+    """
+    Evaluates prior operating days strictly before `target_date` to determine how many
+    consecutive scheduled shifts each driver ended up in Helper / Sweeper / On-Call
+    without actually driving a solo route.
+
+    Source priority per historical day (most accurate first):
+      1. Actual Dispatch Roster snapshot (`history/roster_<date>*.xlsx` or `live_roster_df`
+         if `d == today`) + Closing Checklist (`history/closing_checklist_<date>.xlsx`).
+         If a driver was soft-finalized as Helper/Sweeper at 17:30 but backfilled a route
+         the next morning, they appear as an actual Driver here and their streak resets to 0.
+      2. 17:30 Soft-Finalized Roster (`rosters_1730/roster_1730_<date>.xlsx`) fallback
+         when no dispatch/closing snapshot exists for that date.
+
+    Returns:
+      {
+        normalized_driver_name: {
+          "consecutive_cuts": int,   # 0, 1, 2+
+          "boost_points": float,     # +10.0 for 1 consecutive cut (0 if 2+ protected or ineligible)
+          "is_protected": bool,      # True when consecutive_cuts >= 2 and eligible
+          "ineligible": bool,        # True if 30d NCNS >= 1 or 30d Call-Outs >= 2
+          "last_outcome": str,       # Diagnostic label
+        }
+      }
+    """
+    if target_date is None:
+        target_date = get_local_today()
+    elif isinstance(target_date, pd.Timestamp):
+        target_date = target_date.date()
+
+    today_local = get_local_today()
+
+    # 1. Build 30-day attendance abuse guardrail & per-date callout/NCNS exclusions
+    cutoff_30 = target_date - datetime.timedelta(days=30)
+    ncns_30d = {}
+    callout_30d = {}
+    absent_on_date = {}  # {date_iso: set(norm_name)}
+
+    if (
+        attendance_log_df is not None
+        and not attendance_log_df.empty
+        and "Driver Name" in attendance_log_df.columns
+    ):
+        for _, row in attendance_log_df.iterrows():
+            norm_dn = _normalize_person_name(row.get("Driver Name", ""))
+            if not norm_dn:
+                continue
+            try:
+                inf_date = pd.to_datetime(row.get("Date")).date()
+            except Exception:
+                continue
+
+            inf_upper = str(row.get("Infraction Type", "")).upper()
+            is_ncns = any(k in inf_upper for k in ["NCNS", "NO-CALL", "NO-SHOW", "NOSHOW"])
+            is_callout = any(k in inf_upper for k in ["CALL-OUT", "CALL OUT", "CALLOUT"])
+
+            if is_ncns or is_callout:
+                d_iso = inf_date.strftime("%Y-%m-%d")
+                absent_on_date.setdefault(d_iso, set()).add(norm_dn)
+
+            if cutoff_30 <= inf_date <= target_date:
+                if is_ncns:
+                    ncns_30d[norm_dn] = ncns_30d.get(norm_dn, 0) + 1
+                elif is_callout:
+                    callout_30d[norm_dn] = callout_30d.get(norm_dn, 0) + 1
+
+    # Index available dispatch roster snapshots by YYYY-MM-DD prefix
+    all_snap_files = list_snapshot_files()
+    snaps_by_date = {}
+    for fname in all_snap_files:
+        m = re.search(r"roster_(\d{4}-\d{2}-\d{2})", fname)
+        if m:
+            snaps_by_date.setdefault(m.group(1), []).append(fname)
+
+    # Walk backwards day-by-day before target_date (most recent first)
+    daily_outcomes = []  # list of (date_iso, {norm_name: "DROVE" | "CUT"})
+    for offset in range(1, lookback_days + 1):
+        check_dt = target_date - datetime.timedelta(days=offset)
+        d_iso = check_dt.strftime("%Y-%m-%d")
+        day_absences = absent_on_date.get(d_iso, set())
+
+        actual_drove = set()
+        if check_dt == today_local and live_roster_df is not None and not live_roster_df.empty:
+            actual_drove |= _extract_actual_route_drivers_from_roster(live_roster_df)
+
+        for fname in snaps_by_date.get(d_iso, []):
+            snap_df = load_snapshot_file(fname)
+            actual_drove |= _extract_actual_route_drivers_from_roster(snap_df)
+
+        closing_df = load_dataframe_auto(f"{HISTORY_DIR}/closing_checklist_{d_iso}.xlsx")
+        if closing_df is not None and not closing_df.empty:
+            actual_drove |= _extract_actual_route_drivers_from_closing(closing_df)
+
+        plan_1730 = load_1730_roster_from_storage(d_iso)
+
+        day_map = {}
+        # Everyone who actually drove a solo route resets their streak
+        for norm_dn in actual_drove:
+            if norm_dn not in day_absences:
+                day_map[norm_dn] = "DROVE"
+
+        # Check who was rostered as Helper / Sweeper / On-Call (or Driver if no actual log exists yet)
+        if plan_1730 is not None and not plan_1730.empty and "Driver Name" in plan_1730.columns:
+            shift_col = (
+                "Proposed Shift"
+                if "Proposed Shift" in plan_1730.columns
+                else ("Current Status" if "Current Status" in plan_1730.columns else None)
+            )
+            if shift_col:
+                for _, r in plan_1730.iterrows():
+                    norm_dn = _normalize_person_name(r.get("Driver Name", ""))
+                    if not norm_dn or norm_dn in day_absences:
+                        continue
+                    if day_map.get(norm_dn) == "DROVE":
+                        continue
+
+                    sh = str(r.get(shift_col, "")).strip().upper()
+                    if sh in ["HELPER", "SWEEPER", "ON-CALL", "ON CALL", "STANDBY"]:
+                        day_map[norm_dn] = "CUT"
+                    elif sh == "DRIVER" and not actual_drove:
+                        # No dispatch/closing actuals recorded yet for this past date; trust 17:30 Driver assignment
+                        day_map[norm_dn] = "DROVE"
+
+        if day_map:
+            daily_outcomes.append((d_iso, day_map))
+
+    # Compute consecutive trailing CUT streak per driver
+    tracked_drivers = set()
+    for _, d_map in daily_outcomes:
+        tracked_drivers.update(d_map.keys())
+
+    results = {}
+    for norm_dn in tracked_drivers:
+        streak = 0
+        last_outcome = ""
+        for _, d_map in daily_outcomes:
+            if norm_dn not in d_map:
+                # Driver was scheduled Off / PTO / not rostered that day -> does not break or increment streak
+                continue
+            outcome = d_map[norm_dn]
+            if not last_outcome:
+                last_outcome = outcome
+            if outcome == "CUT":
+                streak += 1
+            else:
+                break
+
+        ineligible = (ncns_30d.get(norm_dn, 0) >= 1) or (callout_30d.get(norm_dn, 0) >= 2)
+        if ineligible or streak <= 0:
+            boost_pts = 0.0
+            is_protected = False
+        elif streak == 1:
+            boost_pts = 10.0
+            is_protected = False
+        else:
+            boost_pts = 10.0
+            is_protected = True
+
+        results[norm_dn] = {
+            "consecutive_cuts": streak,
+            "boost_points": boost_pts,
+            "is_protected": is_protected,
+            "ineligible": ineligible,
+            "last_outcome": last_outcome,
+        }
+
+    return results
 
 
 def get_scheduled_not_routed_summary(
