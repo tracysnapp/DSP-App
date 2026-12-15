@@ -20,6 +20,7 @@ except ImportError:
 DAY_ORDER = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 FRONT_HALF_INDICES = [0, 1, 2, 3]  # Sun, Mon, Tue, Wed
 BACK_HALF_INDICES = [3, 4, 5, 6]  # Wed, Thu, Fri, Sat
+WORK_SHIFTS = ["Driver", "ORE", "ORE - Rider", "Sweeper", "Helper", "OPS-AM", "OPS-PM"]
 
 
 def normalize_standing_rules(standing_rules_dict):
@@ -33,7 +34,7 @@ def normalize_standing_rules(standing_rules_dict):
             "mode": "Fixed Days" | "Weekly Quota",
             "days": ["Sun", ...],
             "days_per_week": int,
-            "shift": "Driver" | "Sweeper" | "Helper" | "OPS-AM" | "OPS-PM" | "On-Call" | "Cannot Work",
+            "shift": "Driver" | "ORE" | "ORE - Rider" | "Sweeper" | "Helper" | "OPS-AM" | "OPS-PM" | "On-Call" | "Cannot Work",
             "lock_only_fixed_days": bool,
           },
           ...
@@ -122,7 +123,6 @@ def get_driver_rule_constraints(standing_rules_dict, driver_name):
       - fixed_shifts: dict {day_prefix: shift_code} for Fixed Days rules
       - quota_rules: list of {'shift': str, 'days_per_week': int}
       - lock_only_fixed_days: bool
-      - is_1730_locked_day(day_prefix): helper check
     """
     norm = normalize_standing_rules(standing_rules_dict)
     entry = norm.get(str(driver_name).strip().lower(), {})
@@ -172,7 +172,7 @@ def apply_standing_schedules_to_df(
     schedule_df, day_headers, standing_rules_dict, overwrite_existing=False
 ):
     """
-    Applies Fixed Days standing rules and 'Cannot Work' blackout days to `schedule_df`.
+    Applies Fixed Days standing rules and 'Cannot Work' blackout days ('🚫 Off') to `schedule_df`.
     Never overwrites 'Rqst Off' (Long-Range PTO takes precedence).
     """
     if (
@@ -216,7 +216,7 @@ def apply_standing_schedules_to_df(
             if overwrite_existing or curr_val in ["", "None", "nan", "NaN"]:
                 df.at[idx, dh] = fixed_shift
 
-        # 2. Enforce 'Cannot Work' blackout days as 'Off' (unless already 'Rqst Off')
+        # 2. Enforce 'Cannot Work' blackout days as '🚫 Off' (unless already 'Rqst Off')
         for d_prefix in blocked_days:
             dh = day_prefix_to_header.get(d_prefix)
             if not dh or dh not in df.columns:
@@ -224,8 +224,8 @@ def apply_standing_schedules_to_df(
             curr_val = str(df.at[idx, dh]).strip()
             if curr_val == "Rqst Off":
                 continue
-            if overwrite_existing or curr_val in ["", "None", "nan", "NaN", "Off"]:
-                df.at[idx, dh] = "Off"
+            if overwrite_existing or curr_val in ["", "None", "nan", "NaN", "Off", "🚫 Off"]:
+                df.at[idx, dh] = "🚫 Off"
 
     return df
 
@@ -293,6 +293,10 @@ def generate_discord_schedule(schedule_df, week_str="18-Oct to 24-Oct"):
         s = str(val).strip().upper()
         if s in ["DRIVER"]:
             return "Driver"
+        elif s in ["ORE"]:
+            return "ORE"
+        elif s in ["ORE - RIDER", "ORE-RIDER", "RIDER"]:
+            return "Rider"
         elif s in ["SWEEPER"]:
             return "Sweeper"
         elif s in ["HELPER"]:
@@ -393,12 +397,16 @@ def generate_schedule_pdf(
     def format_pdf_cell(val):
         s = str(val).strip() if pd.notna(val) else ""
         u = s.upper()
-        if u in ["", "NAN", "NONE", "OFF", "RQST OFF", "REQUEST OFF", "PTO", "RQSTOFF"]:
+        if u in ["", "NAN", "NONE", "OFF", "🚫 OFF", "RQST OFF", "REQUEST OFF", "PTO", "RQSTOFF"]:
             return ""
         if u in ["OPS-AM", "OPS-PM", "OPS", "OPS DISPATCH", "OPS CLOSEOUT"]:
             return "OPS"
         if u in ["DRIVER"]:
             return "Driver"
+        if u in ["ORE"]:
+            return "ORE"
+        if u in ["ORE - RIDER", "ORE-RIDER"]:
+            return "ORE-Rider"
         if u in ["SWEEPER"]:
             return "Sweeper"
         if u in ["HELPER"]:
@@ -553,6 +561,22 @@ def generate_schedule_pdf(
                         (c_idx, r_idx),
                         (c_idx, r_idx),
                         colors.HexColor("#1E3A8A"),
+                    )
+                    tbl_style.add(
+                        "FONTNAME", (c_idx, r_idx), (c_idx, r_idx), "Helvetica-Bold"
+                    )
+                elif val in ["ORE", "ORE-Rider"]:
+                    tbl_style.add(
+                        "BACKGROUND",
+                        (c_idx, r_idx),
+                        (c_idx, r_idx),
+                        colors.HexColor("#F3E8FF"),
+                    )
+                    tbl_style.add(
+                        "TEXTCOLOR",
+                        (c_idx, r_idx),
+                        (c_idx, r_idx),
+                        colors.HexColor("#6B21A8"),
                     )
                     tbl_style.add(
                         "FONTNAME", (c_idx, r_idx), (c_idx, r_idx), "Helvetica-Bold"
@@ -815,7 +839,7 @@ def auto_generate_pattern_weekly_schedule(
 ):
     """
     Demand-balanced auto-scheduler supporting multiple standing rules per driver:
-    - Step 0: Applies Fixed Days standing rules and enforces 'Cannot Work' blackout days ('Off').
+    - Step 0: Applies Fixed Days standing rules and enforces 'Cannot Work' blackout days ('🚫 Off').
     - Step 0b: Fulfills Weekly Quota standing rules (e.g., 2 days OPS-AM + 2 days Driver)
       respecting 'Cannot Work' days, 'Rqst Off', and max consecutive days.
     - Pass 1: Ensures every remaining unlocked driver receives at least `min_shifts_per_driver`
@@ -827,8 +851,8 @@ def auto_generate_pattern_weekly_schedule(
         return schedule_df
 
     df = schedule_df.copy()
-    work_shifts = ["Driver", "Sweeper", "Helper", "OPS-AM", "OPS-PM"]
-    protected_statuses = ["Rqst Off", "Off", "On-Call"]
+    work_shifts = list(WORK_SHIFTS)
+    protected_statuses = ["Rqst Off", "Off", "🚫 Off", "On-Call"]
 
     norm_rules = normalize_standing_rules(standing_rules_dict)
 
@@ -950,10 +974,10 @@ def auto_generate_pattern_weekly_schedule(
         driver_pref = pref_map.get(d_name, "Any").title()
         trailing_streak = trailing_streaks[idx]
 
-        # Prioritize non-Driver quotas (like OPS-AM/OPS-PM) first, then Driver quotas
+        # Prioritize non-Driver quotas (like OPS-AM/OPS-PM) first, then Driver/ORE quotas
         sorted_quotas = sorted(
             quota_rules,
-            key=lambda q: 0 if q["shift"] != "Driver" else 1,
+            key=lambda q: 0 if q["shift"] not in ["Driver", "ORE"] else 1,
         )
 
         for q_rule in sorted_quotas:
@@ -985,8 +1009,8 @@ def auto_generate_pattern_weekly_schedule(
                 if existing_val != "" and existing_val.lower() not in ["none", "nan"]:
                     continue
 
-                # For Driver shifts, skip days with 0 expected routes
-                if target_shift == "Driver" and buffered_targets[dh] <= 0:
+                # For Driver/ORE shifts, skip days with 0 expected routes
+                if target_shift in ["Driver", "ORE"] and buffered_targets[dh] <= 0:
                     continue
 
                 if _would_exceed_consecutive_limit(
@@ -1006,7 +1030,6 @@ def auto_generate_pattern_weekly_schedule(
     strictly_locked_drivers = set()
     for dn_key in norm_rules:
         c_info = get_driver_rule_constraints(norm_rules, dn_key)
-        # Locked if user checked "Lock strictly to these fixed days" OR if driver has Weekly Quota rules
         if c_info["lock_only_fixed_days"] or len(c_info["quota_rules"]) > 0:
             strictly_locked_drivers.add(dn_key)
 
@@ -1162,6 +1185,8 @@ def calculate_driver_attendance_metrics(schedule_df, attendance_log_df):
             shift_val = str(row.get(col, "")).strip().upper()
             if shift_val in [
                 "DRIVER",
+                "ORE",
+                "ORE - RIDER",
                 "SWEEPER",
                 "HELPER",
                 "OPS-AM",
