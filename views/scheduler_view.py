@@ -22,6 +22,7 @@ from engine import (
     save_weekly_schedule_to_storage,
     save_weekly_targets_storage,
 )
+from modules.roster import _normalize_person_name, get_driver_bounce_back_history
 from modules.schedule import (
     apply_standing_schedules_to_df,
     auto_generate_pattern_weekly_schedule,
@@ -253,17 +254,18 @@ def _compute_1730_roster_plan(
     drivers_df: pd.DataFrame,
     standing_rules: dict,
     att_penalties: dict,
+    bounce_history: dict = None,
 ) -> pd.DataFrame:
     """
-    Ranks scheduled Driver/Sweeper/Helper/On-Call pool for `target_day_header` and assigns:
-      - Scheduled Helpers                    -> Helper (preserved; assigned Wave 1 Show Time)
+    Ranks scheduled Driver/Sweeper/Helper/On-Call pool for `target_day_header` using:
+      - Standing rule locks, 2-day weekly minimum protection, and Option 1 Consecutive Cut Bounce-Back
+        (verified against actual solo routes driven, including morning call-out backfills).
       - Ranks 1..confirmed_routes            -> Driver (allocated to each wave's exact route count; Show = Wave - 30m)
       - Next round(routes * 0.10)            -> Sweeper (assigned Wave 1 Show Time = Wave 1 - 30m)
-      - Next round(routes * 0.10)            -> On-Call
-      - Remaining scheduled pool             -> Off
+      - All remaining scheduled drivers      -> Helper (assigned Wave 1 Show Time; On-Call remains manual-only)
     """
     sweeper_cap = int(round(confirmed_routes * 0.10))
-    oncall_cap = int(round(confirmed_routes * 0.10))
+    bounce_history = bounce_history or {}
 
     score_map = {}
     if drivers_df is not None and not drivers_df.empty and "Driver Name" in drivers_df.columns:
@@ -276,7 +278,6 @@ def _compute_1730_roster_plan(
             score_map[nm] = sc
 
     day_prefix = target_day_header.split()[0]
-    helper_candidates = []
     route_pool_candidates = []
 
     for _, row in week_sched_df.iterrows():
@@ -288,6 +289,7 @@ def _compute_1730_roster_plan(
             continue
 
         nm_lower = name.lower()
+        norm_nm = _normalize_person_name(name)
         constraints = get_driver_rule_constraints(standing_rules, nm_lower)
         if day_prefix in constraints["blocked_days"]:
             continue
@@ -305,100 +307,99 @@ def _compute_1730_roster_plan(
         )
         needs_min_shifts = 1 if other_shifts < 2 else 0
 
+        # Option 1 Bounce-Back evaluation (based on actual solo routes driven prior days)
+        b_info = bounce_history.get(norm_nm, {})
+        consec_cuts = int(b_info.get("consecutive_cuts", 0))
+        is_bounce_protected = bool(b_info.get("is_protected", False))
+        bounce_boost = float(b_info.get("boost_points", 0.0))
+        bounce_ineligible = bool(b_info.get("ineligible", False))
+
         base_score = score_map.get(nm_lower, 100.0)
         att_pen = att_penalties.get(nm_lower, 0)
-        effective_score = round(base_score - att_pen, 1)
+        effective_score = round(base_score - att_pen + bounce_boost, 1)
 
         reasons = []
-        if curr_code == "Helper":
-            reasons.append("Scheduled Helper")
         if is_locked:
             reasons.append("Locked Standing Rule")
         if needs_min_shifts:
             reasons.append(f"Protects 2-Day Min ({other_shifts} other shifts)")
+        if is_bounce_protected:
+            reasons.append(f"Protected: {consec_cuts}x Consecutive Non-Route")
+        elif bounce_boost > 0 and consec_cuts == 1:
+            reasons.append(f"Bounce-Back (+{int(bounce_boost)}pt: 1 prior non-route)")
+        elif consec_cuts >= 1 and bounce_ineligible:
+            reasons.append("Bounce-Back Held (30d NCNS/Call-Outs)")
         if att_pen > 0:
             reasons.append(f"-{att_pen}pt 30d Attendance")
 
-        rec = {
-            "Driver Name": name,
-            "Current Status": curr_code,
-            "Other Shifts": other_shifts,
-            "Base Score": base_score,
-            "30d Att Penalty": att_pen,
-            "Effective Score": effective_score,
-            "_is_locked": 1 if is_locked else 0,
-            "_needs_min": needs_min_shifts,
-            "Priority Reason": ", ".join(reasons) if reasons else "Performance Rank",
-        }
-        if curr_code == "Helper":
-            helper_candidates.append(rec)
-        else:
-            route_pool_candidates.append(rec)
+        route_pool_candidates.append(
+            {
+                "Driver Name": name,
+                "Current Status": curr_code,
+                "Other Shifts": other_shifts,
+                "Base Score": base_score,
+                "30d Att Penalty": att_pen,
+                "Effective Score": effective_score,
+                "_is_locked": 1 if is_locked else 0,
+                "_needs_min": needs_min_shifts,
+                "_bounce_prot": 1 if is_bounce_protected else 0,
+                "Priority Reason": ", ".join(reasons) if reasons else "Performance Rank",
+            }
+        )
 
-    if not route_pool_candidates and not helper_candidates:
+    if not route_pool_candidates:
         return pd.DataFrame()
 
     first_wave_time = wave_specs[0]["wave_time"]
     first_wave_show = wave_specs[0]["show_time"]
 
-    # 1. Rank Driver/Sweeper/On-Call pool
-    if route_pool_candidates:
-        cand_df = pd.DataFrame(route_pool_candidates)
-        cand_df = cand_df.sort_values(
-            by=["_is_locked", "_needs_min", "Effective Score", "Other Shifts", "Driver Name"],
-            ascending=[False, False, False, True, True],
-        ).reset_index(drop=True)
+    cand_df = pd.DataFrame(route_pool_candidates)
+    cand_df = cand_df.sort_values(
+        by=[
+            "_is_locked",
+            "_needs_min",
+            "_bounce_prot",
+            "Effective Score",
+            "Other Shifts",
+            "Driver Name",
+        ],
+        ascending=[False, False, False, False, True, True],
+    ).reset_index(drop=True)
 
-        wave_slot_assignments = []
-        for ws in wave_specs:
-            for _ in range(ws["routes"]):
-                wave_slot_assignments.append((ws["wave_time"], ws["show_time"]))
+    wave_slot_assignments = []
+    for ws in wave_specs:
+        for _ in range(ws["routes"]):
+            wave_slot_assignments.append((ws["wave_time"], ws["show_time"]))
 
-        new_statuses = []
-        assigned_waves = []
-        assigned_shows = []
+    new_statuses = []
+    assigned_waves = []
+    assigned_shows = []
 
-        for idx in range(len(cand_df)):
-            if idx < confirmed_routes:
-                new_statuses.append("Driver")
-                if idx < len(wave_slot_assignments):
-                    w_val, s_val = wave_slot_assignments[idx]
-                else:
-                    w_val, s_val = first_wave_time, first_wave_show
-                assigned_waves.append(w_val)
-                assigned_shows.append(s_val)
-            elif idx < confirmed_routes + sweeper_cap:
-                new_statuses.append("Sweeper")
-                assigned_waves.append(first_wave_time)
-                assigned_shows.append(first_wave_show)
-            elif idx < confirmed_routes + sweeper_cap + oncall_cap:
-                new_statuses.append("On-Call")
-                assigned_waves.append("")
-                assigned_shows.append("")
+    for idx in range(len(cand_df)):
+        if idx < confirmed_routes:
+            new_statuses.append("Driver")
+            if idx < len(wave_slot_assignments):
+                w_val, s_val = wave_slot_assignments[idx]
             else:
-                new_statuses.append("Off")
-                assigned_waves.append("")
-                assigned_shows.append("")
+                w_val, s_val = first_wave_time, first_wave_show
+            assigned_waves.append(w_val)
+            assigned_shows.append(s_val)
+        elif idx < confirmed_routes + sweeper_cap:
+            new_statuses.append("Sweeper")
+            assigned_waves.append(first_wave_time)
+            assigned_shows.append(first_wave_show)
+        else:
+            # Default all remaining scheduled drivers to Helper (On-Call remains available for manual selection)
+            new_statuses.append("Helper")
+            assigned_waves.append(first_wave_time)
+            assigned_shows.append(first_wave_show)
 
-        cand_df["Proposed Shift"] = new_statuses
-        cand_df["Wave Time"] = assigned_waves
-        cand_df["Show Time"] = assigned_shows
-    else:
-        cand_df = pd.DataFrame()
+    cand_df["Proposed Shift"] = new_statuses
+    cand_df["Wave Time"] = assigned_waves
+    cand_df["Show Time"] = assigned_shows
+    cand_df["Rank"] = cand_df.index + 1
 
-    # 2. Preserve Scheduled Helpers (assigned Wave 1 Show Time)
-    if helper_candidates:
-        hlp_df = pd.DataFrame(helper_candidates).sort_values(by=["Driver Name"]).reset_index(drop=True)
-        hlp_df["Proposed Shift"] = "Helper"
-        hlp_df["Wave Time"] = first_wave_time
-        hlp_df["Show Time"] = first_wave_show
-        combined_df = pd.concat([cand_df, hlp_df], ignore_index=True)
-    else:
-        combined_df = cand_df
-
-    combined_df["Rank"] = combined_df.index + 1
-
-    return combined_df[
+    return cand_df[
         [
             "Rank",
             "Driver Name",
@@ -450,6 +451,7 @@ def _build_1730_discord_notice(
     Formats the 17:30 Confirmed Roster notice within Discord's 2,000-character limit.
     Tags @everyone, omits headcounts, and shows all Sweepers and Helpers as regular
     Drivers on Wave 1's showtime so only dispatch sees their internal designation.
+    Includes ON-CALL STANDBY only when a dispatcher manually sets someone to On-Call.
     """
     first_wave_time = wave_specs[0]["wave_time"] if wave_specs else "10:40 AM"
     first_wave_show = wave_specs[0]["show_time"] if wave_specs else "10:10 AM"
@@ -518,15 +520,13 @@ def _build_1730_discord_notice(
         else:
             lines.append("• None")
 
-        lines.append("")
-        lines.append("📲 **ON-CALL STANDBY — Keep Phone Available 08:30–11:00 AM:**")
         if oncalls:
+            lines.append("")
+            lines.append("📲 **ON-CALL STANDBY — Keep Phone Available 08:30–11:00 AM:**")
             if inline_names:
                 lines.append(", ".join([str(o).strip() for o in oncalls]))
             else:
                 lines.extend([f"• {str(o).strip()}" for o in oncalls])
-        else:
-            lines.append("• None")
 
         if offs:
             lines.append("")
@@ -731,9 +731,9 @@ def render_scheduler_tab():
                 st.caption(
                     "Enter tomorrow's 17:30 finalized route count and number of waves (default 4 waves:"
                     " 10:40 AM, 10:55 AM, 11:00 AM, 11:15 AM). Show Times automatically calculate"
-                    " 30 minutes prior to each wave, Sweepers (+10%) and Helpers match Wave 1's show time"
-                    " (and post as Wave 1 Drivers on Discord), and On-Call is capped at +10%."
-                    " Changes auto-save to a standalone 17:30 roster file without altering the weekly schedule."
+                    " 30 minutes prior to each wave, Sweepers (+10%) and remaining Helpers match Wave 1's show time"
+                    " (and post as Wave 1 Drivers on Discord), and On-Call remains available for manual selection."
+                    " Bounce-back rotation checks who actually drove a solo route on prior days (including call-out backfills)."
                 )
                 tomorrow_dt = get_local_date() + datetime.timedelta(days=1)
                 default_day_idx = 0
@@ -751,7 +751,8 @@ def render_scheduler_tab():
                         key=f"cut_day_{week_key}",
                     )
                     target_day_idx = day_headers.index(target_dh)
-                    target_date_iso = day_dates[target_day_idx].strftime("%Y-%m-%d")
+                    target_date_obj = day_dates[target_day_idx]
+                    target_date_iso = target_date_obj.strftime("%Y-%m-%d")
 
                     default_rt_cnt = int(
                         expected_routes_dict.get(target_dh, DEFAULT_EXPECTED_ROUTES)
@@ -818,7 +819,6 @@ def render_scheduler_tab():
 
                 soft_routes = int(input_1730_routes)
                 sweeper_target = int(round(soft_routes * 0.10))
-                oncall_target = int(round(soft_routes * 0.10))
                 total_active_needed = soft_routes + sweeper_target
 
                 if allocated_wave_routes != soft_routes:
@@ -835,8 +835,8 @@ def render_scheduler_tab():
                 )
                 st.info(
                     f"**17:30 Finalized Routes:** **{soft_routes}** | **Sweepers (+10%):** **{sweeper_target}**"
-                    f" (Show: **{first_wave_show}**, same as Wave 1) | **Total Active:** **{total_active_needed}**"
-                    f" | **On-Call Cap (+10%):** **{oncall_target}**\n\n"
+                    f" (Show: **{first_wave_show}**, same as Wave 1) | **Remaining Pool:** **Helper (Default)**"
+                    f" | **On-Call:** **Manual Only**\n\n"
                     f"**Wave Breakdown:** {wave_summary_str}"
                 )
 
@@ -864,6 +864,11 @@ def render_scheduler_tab():
                     or plan_state_key not in st.session_state
                     or st.session_state.get(plan_sig_key) != current_plan_sig
                 ):
+                    bounce_history = get_driver_bounce_back_history(
+                        target_date=target_date_obj,
+                        attendance_log_df=att_df,
+                        live_roster_df=st.session_state.get("roster_df"),
+                    )
                     computed_df = _compute_1730_roster_plan(
                         week_sched_df=week_sched_df,
                         target_day_header=target_dh,
@@ -874,6 +879,7 @@ def render_scheduler_tab():
                         drivers_df=drivers_df,
                         standing_rules=standing_rules,
                         att_penalties=att_penalties,
+                        bounce_history=bounce_history,
                     )
                     if not computed_df.empty:
                         computed_df = _sync_1730_plan_rows(computed_df, wave_specs, wave_to_show)
@@ -896,8 +902,8 @@ def render_scheduler_tab():
                     m1.metric("Scheduled Pool", len(base_plan_df))
                     m2.metric("Drivers", int((base_plan_df["Proposed Shift"] == "Driver").sum()))
                     m3.metric("Sweepers (+10%)", int((base_plan_df["Proposed Shift"] == "Sweeper").sum()))
-                    m4.metric("Helpers", int((base_plan_df["Proposed Shift"] == "Helper").sum()))
-                    m5.metric("On-Call Cap (+10%)", int((base_plan_df["Proposed Shift"] == "On-Call").sum()))
+                    m4.metric("Helpers (Default)", int((base_plan_df["Proposed Shift"] == "Helper").sum()))
+                    m5.metric("On-Call (Manual)", int((base_plan_df["Proposed Shift"] == "On-Call").sum()))
                     m6.metric("Released / Off", int((base_plan_df["Proposed Shift"] == "Off").sum()))
 
                     wave_cfg_hash = hashlib.md5(
@@ -999,7 +1005,7 @@ def render_scheduler_tab():
                             if save_1730_roster_to_storage(synced_plan, target_date_iso):
                                 log_dispatch_action(
                                     f"Saved standalone 17:30 roster for {target_dh} ({target_date_iso}):"
-                                    f" {soft_routes} routes across {len(wave_specs)} waves, {sweeper_target} sweepers, {oncall_target} on-call cap.",
+                                    f" {soft_routes} routes across {len(wave_specs)} waves, {sweeper_target} sweepers.",
                                     username=st.session_state.get("user_name"),
                                 )
                                 st.toast(
@@ -1148,6 +1154,7 @@ def render_scheduler_tab():
                     drivers_df=drivers_df,
                     prev_week_schedule_df=prev_df,
                     standing_rules_dict=standing_rules,
+                    attendance_log_df=att_df,
                 )
                 if save_weekly_schedule_to_storage(auto_df, year=yr, week_num=wk_num):
                     st.toast("Auto-generated weekly schedule (+20% Driver buffer)!", icon="⚡")
