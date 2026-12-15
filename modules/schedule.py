@@ -5,6 +5,7 @@ import math
 import urllib.request
 import pandas as pd
 from engine import get_local_now
+from modules.roster import _normalize_person_name, get_driver_bounce_back_history
 
 try:
     from reportlab.lib import colors
@@ -818,7 +819,7 @@ def auto_generate_pattern_weekly_schedule(
     - Step 0b: Fulfills Weekly Quota standing rules (e.g., 2 days OPS-AM + 2 days Driver)
       respecting 'Cannot Work' days, 'Rqst Off', and max consecutive days.
     - Pass 1: Ensures every remaining unlocked driver receives at least `min_shifts_per_driver`
-      (2 shifts/week) in reliability-adjusted scorecard-rank order.
+      (2 shifts/week) in reliability-adjusted scorecard-rank order (with Option 1 bounce-back boost).
     - Pass 2: Tops up unlocked drivers up to `target_shifts_per_driver` (4 shifts/week)
       within daily +20% overstrength targets.
     """
@@ -852,6 +853,18 @@ def auto_generate_pattern_weekly_schedule(
     role_map = {}
     att_penalties = _compute_attendance_penalty_map(attendance_log_df)
 
+    # Option 1 Bounce-Back History based on who actually drove solo routes
+    ref_start_date = None
+    if day_headers:
+        try:
+            ref_start_date = pd.to_datetime(day_headers[0], format="%a %d %b", errors="coerce").date()
+        except Exception:
+            ref_start_date = None
+    bounce_history = get_driver_bounce_back_history(
+        target_date=ref_start_date if ref_start_date else get_local_now().date(),
+        attendance_log_df=attendance_log_df,
+    )
+
     if (
         drivers_df is not None
         and not drivers_df.empty
@@ -879,6 +892,10 @@ def auto_generate_pattern_weekly_schedule(
 
         for _, r in drivers_df.iterrows():
             d_name = str(r.get("Driver Name", "")).strip().lower()
+            norm_dn = _normalize_person_name(d_name)
+            b_info = bounce_history.get(norm_dn, {})
+            b_boost = float(b_info.get("boost_points", 0.0)) + (1000.0 if b_info.get("is_protected") else 0.0)
+
             if p_col:
                 pref_map[d_name] = str(r.get(p_col, "Any")).strip()
             if r_col:
@@ -888,15 +905,18 @@ def auto_generate_pattern_weekly_schedule(
                     base_sc = float(r.get(s_col, 100.0))
                 except Exception:
                     base_sc = 100.0
-                score_map[d_name] = base_sc - att_penalties.get(d_name, 0.0)
+                score_map[d_name] = base_sc - att_penalties.get(d_name, 0.0) + b_boost
 
-    df["__temp_score"] = (
-        df["Driver Name"]
-        .astype(str)
-        .str.strip()
-        .str.lower()
-        .map(lambda n: score_map.get(n, 100.0 - att_penalties.get(n, 0.0)))
-    )
+    def _row_priority_score(raw_name):
+        dn = str(raw_name).strip().lower()
+        if dn in score_map:
+            return score_map[dn]
+        norm_dn = _normalize_person_name(dn)
+        b_info = bounce_history.get(norm_dn, {})
+        b_boost = float(b_info.get("boost_points", 0.0)) + (1000.0 if b_info.get("is_protected") else 0.0)
+        return 100.0 - att_penalties.get(dn, 0.0) + b_boost
+
+    df["__temp_score"] = df["Driver Name"].map(_row_priority_score)
     df = df.sort_values(by="__temp_score", ascending=False).reset_index(drop=True)
 
     # Roster 20% overstrength from daily target to account for sweepers, helpers, and call-outs
