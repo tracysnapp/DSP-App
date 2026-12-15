@@ -1,5 +1,6 @@
 import datetime
 import hashlib
+import html
 import math
 import uuid
 import pandas as pd
@@ -33,10 +34,24 @@ from modules.schedule import (
     send_discord_webhook,
 )
 
-SHIFT_OPTIONS = ["", "Driver", "Sweeper", "Helper", "OPS-AM", "OPS-PM", "On-Call", "Off", "Rqst Off"]
+SHIFT_OPTIONS = [
+    "",
+    "Driver",
+    "ORE",
+    "ORE - Rider",
+    "Sweeper",
+    "Helper",
+    "OPS-AM",
+    "OPS-PM",
+    "On-Call",
+    "Off",
+    "🚫 Off",
+    "Rqst Off",
+]
 DAY_PREFIXES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 DEFAULT_EXPECTED_ROUTES = 40
-WORK_CODES = ["Driver", "Sweeper", "Helper", "OPS-AM", "OPS-PM"]
+WORK_CODES = ["Driver", "ORE", "ORE - Rider", "Sweeper", "Helper", "OPS-AM", "OPS-PM"]
+ROUTE_DRIVER_CODES = ["Driver", "ORE"]
 WEBHOOK_STORAGE_KEY = "__discord_1730_webhook__"
 DISCORD_MAX_CHARS = 2000
 
@@ -55,8 +70,7 @@ def _get_amazon_week_details(ref_date: datetime.date = None):
     """
     Calculates Amazon Sunday-Saturday week year, week number, date list, headers, and range label.
     Amazon counts the partial/opening week containing Jan 1 as Week 1, so the first full
-    Sunday-start week of the year is Week 2 (e.g., Dec 06–12, 2026 = Week 50; Dec 27, 2026–Jan 02, 2027 = Week 53;
-    Jan 03–09, 2027 = Week 1 of 2027).
+    Sunday-start week of the year is Week 2.
     """
     if ref_date is None:
         ref_date = get_local_date()
@@ -73,7 +87,6 @@ def _get_amazon_week_details(ref_date: datetime.date = None):
     first_sunday = year_start + datetime.timedelta(days=first_sun_offset)
 
     if week_start < first_sunday:
-        # Partial week straddling Dec 31 / Jan 1 belongs to prior year's final week
         prev_year = amazon_year - 1
         prev_year_start = datetime.date(prev_year, 1, 1)
         prev_first_sun = prev_year_start + datetime.timedelta(
@@ -83,7 +96,6 @@ def _get_amazon_week_details(ref_date: datetime.date = None):
         prev_base = 1 if prev_year_start.weekday() == 6 else 2
         week_num = ((week_start - prev_first_sun).days // 7) + prev_base
     else:
-        # If Jan 1 is Sunday, first_sunday is Week 1; otherwise Jan 1's partial week is Week 1 and first_sunday is Week 2
         base_week = 1 if year_start.weekday() == 6 else 2
         week_num = ((week_start - first_sunday).days // 7) + base_week
 
@@ -112,10 +124,6 @@ def _get_saved_targets_for_week(weekly_targets: dict, yr: int, wk_num: int) -> d
 
 
 def _build_default_wave_table(total_routes: int, num_waves: int = 4) -> pd.DataFrame:
-    """
-    Creates a wave breakdown for `num_waves` (default 4) summing to `total_routes`
-    with default wave times: Wave 1 = 10:40 AM, Wave 2 = 10:55 AM, Wave 3 = 11:00 AM, Wave 4 = 11:15 AM.
-    """
     total_routes = max(1, int(total_routes))
     num_waves = max(1, int(num_waves))
     min_waves_needed = int(math.ceil(total_routes / 15.0))
@@ -153,12 +161,6 @@ def _build_default_wave_table(total_routes: int, num_waves: int = 4) -> pd.DataF
 
 
 def _parse_wave_config_df(wave_cfg_df: pd.DataFrame):
-    """
-    Parses the editable Wave Configuration table and returns:
-      - wave_specs: list of dicts [{'wave_label': 'Wave 1', 'wave_time': '10:40 AM', 'show_time': '10:10 AM', 'routes': 10}, ...]
-      - wave_to_show: dict mapping wave_time -> show_time (30 minutes prior)
-      - total_allocated_routes: int sum of wave routes
-    """
     wave_specs = []
     wave_to_show = {}
     total_allocated_routes = 0
@@ -244,6 +246,163 @@ def _get_30day_attendance_penalties(att_df: pd.DataFrame) -> dict:
     return penalties
 
 
+def _format_rule_basis_summary(standing_rules: dict, driver_name: str) -> str:
+    """Builds a compact badge string indicating if a driver has Standing Rules vs Auto-Scheduler."""
+    c_info = get_driver_rule_constraints(standing_rules, driver_name)
+    parts = []
+    if c_info["fixed_shifts"]:
+        days_str = "/".join(
+            [d for d in DAY_PREFIXES if d in c_info["fixed_shifts"]]
+        )
+        parts.append(f"🔒 Fixed ({days_str})")
+    if c_info["quota_rules"]:
+        q_str = ", ".join(
+            [f"{q['days_per_week']}d {q['shift']}" for q in c_info["quota_rules"]]
+        )
+        parts.append(f"🔒 Quota ({q_str})")
+    if c_info["blocked_days"]:
+        blk_str = "/".join(
+            [d for d in DAY_PREFIXES if d in c_info["blocked_days"]]
+        )
+        parts.append(f"🚫 Off ({blk_str})")
+    return " | ".join(parts) if parts else "⚡ Auto / Manual"
+
+
+def _render_color_coded_schedule_matrix(
+    sched_df: pd.DataFrame,
+    day_headers: list,
+    standing_rules: dict,
+):
+    """
+    Renders a visual HTML matrix that distinguishes:
+      - Standing Rule Shifts (bold indigo border/font with 🔒)
+      - Standing Blackout Days (red strikethrough '🚫 Off')
+      - ORE & ORE - Rider (purple/violet highlight for trainee/trainer pairs)
+      - Auto-Scheduled / Manual shifts (clean standard font)
+    """
+    if sched_df is None or sched_df.empty:
+        return
+
+    th_cells = "".join(
+        [
+            f"<th style='padding:6px 8px; background:#1f2937; color:#fff; text-align:left; border:1px solid #374151;'>Driver Name</th>",
+            f"<th style='padding:6px 8px; background:#1f2937; color:#fff; text-align:left; border:1px solid #374151;'>Rule Basis</th>",
+        ]
+        + [
+            f"<th style='padding:6px 6px; background:#1f2937; color:#fff; text-align:center; border:1px solid #374151;'>{html.escape(dh)}</th>"
+            for dh in day_headers
+        ]
+        + [
+            f"<th style='padding:6px 6px; background:#1f2937; color:#fff; text-align:center; border:1px solid #374151;'>Shifts</th>"
+        ]
+    )
+
+    body_rows = []
+    for idx, row in sched_df.iterrows():
+        d_name = str(row.get("Driver Name", "")).strip()
+        c_info = get_driver_rule_constraints(standing_rules, d_name)
+        fixed_map = c_info["fixed_shifts"]
+        blocked_set = c_info["blocked_days"]
+        quota_shifts = {q["shift"] for q in c_info["quota_rules"]}
+        basis_txt = _format_rule_basis_summary(standing_rules, d_name)
+
+        bg_row = "#ffffff" if idx % 2 == 0 else "#f9fafb"
+        tds = [
+            f"<td style='padding:5px 8px; border:1px solid #e5e7eb; font-weight:600; white-space:nowrap;'>{html.escape(d_name)}</td>",
+            f"<td style='padding:5px 8px; border:1px solid #e5e7eb; font-size:11.5px; color:#374151; white-space:nowrap;'>{html.escape(basis_txt)}</td>",
+        ]
+
+        shift_cnt = 0
+        for dh in day_headers:
+            d_prefix = dh.split()[0]
+            val = str(row.get(dh, "")).strip()
+            if val in WORK_CODES:
+                shift_cnt += 1
+
+            is_fixed_rule = (
+                d_prefix in fixed_map and fixed_map[d_prefix] == val and val != ""
+            )
+            is_quota_rule = (val in quota_shifts and val != "")
+            is_standing_shift = is_fixed_rule or is_quota_rule
+            is_blocked_day = (d_prefix in blocked_set)
+
+            cell_bg = bg_row
+            cell_color = "#111827"
+            font_weight = "400"
+            font_style = "normal"
+            border_css = "1px solid #e5e7eb"
+            display_val = html.escape(val) if val else "&mdash;"
+
+            if val == "🚫 Off" or (is_blocked_day and val in ["", "Off", "🚫 Off"]):
+                cell_bg = "#fef2f2"
+                cell_color = "#b91c1c"
+                font_weight = "700"
+                display_val = "🚫 Off"
+            elif is_blocked_day and val in WORK_CODES:
+                # Conflict warning highlight
+                cell_bg = "#fee2e2"
+                cell_color = "#991b1b"
+                font_weight = "800"
+                border_css = "2px solid #dc2626"
+                display_val = f"⚠️ {html.escape(val)}"
+            elif val == "ORE":
+                cell_bg = "#f3e8ff"
+                cell_color = "#6b21a8"
+                font_weight = "700"
+            elif val == "ORE - Rider":
+                cell_bg = "#ede9fe"
+                cell_color = "#4c1d95"
+                font_weight = "700"
+            elif val in ["OPS-AM", "OPS-PM"]:
+                cell_bg = "#eef2ff"
+                cell_color = "#1e3a8a"
+            elif val == "Sweeper":
+                cell_bg = "#fef3c7"
+                cell_color = "#92400e"
+            elif val == "Helper":
+                cell_bg = "#ecfdf5"
+                cell_color = "#065f46"
+            elif val == "Rqst Off":
+                cell_bg = "#f3f4f6"
+                cell_color = "#6b7280"
+                font_style = "italic"
+
+            if is_standing_shift and not is_blocked_day:
+                font_weight = "800"
+                border_css = "2px solid #2563eb"
+                display_val = f"🔒 {display_val}"
+
+            tds.append(
+                f"<td style='padding:5px 6px; border:{border_css}; background:{cell_bg};"
+                f" color:{cell_color}; font-weight:{font_weight}; font-style:{font_style};"
+                f" text-align:center; white-space:nowrap;'>{display_val}</td>"
+            )
+
+        tds.append(
+            f"<td style='padding:5px 6px; border:1px solid #e5e7eb; font-weight:700; text-align:center;'>{shift_cnt}</td>"
+        )
+        body_rows.append(f"<tr>{''.join(tds)}</tr>")
+
+    legend_html = (
+        "<div style='font-size:12px; margin-bottom:6px; color:#374151;'>"
+        "<span style='border:2px solid #2563eb; padding:1px 6px; border-radius:4px; font-weight:800; margin-right:8px;'>🔒 Bold Blue Border = Standing Rule</span>"
+        "<span style='background:#f3e8ff; color:#6b21a8; padding:1px 6px; border-radius:4px; font-weight:700; margin-right:8px;'>ORE / ORE - Rider = Ride-Along Pair</span>"
+        "<span style='background:#fef2f2; color:#b91c1c; padding:1px 6px; border-radius:4px; font-weight:700; margin-right:8px;'>🚫 Off = Standing Day Off</span>"
+        "<span>Plain Text = Auto-Scheduled / Manual</span>"
+        "</div>"
+    )
+
+    table_html = (
+        f"{legend_html}"
+        "<div style='overflow-x:auto; max-height:520px; border:1px solid #d1d5db; border-radius:6px;'>"
+        "<table style='width:100%; border-collapse:collapse; font-family:sans-serif; font-size:12.5px;'>"
+        f"<thead><tr>{th_cells}</tr></thead>"
+        f"<tbody>{''.join(body_rows)}</tbody>"
+        "</table></div>"
+    )
+    st.markdown(table_html, unsafe_allow_html=True)
+
+
 def _compute_1730_roster_plan(
     week_sched_df: pd.DataFrame,
     target_day_header: str,
@@ -257,12 +416,13 @@ def _compute_1730_roster_plan(
     bounce_history: dict = None,
 ) -> pd.DataFrame:
     """
-    Ranks scheduled Driver/Sweeper/Helper/On-Call pool for `target_day_header` using:
-      - Standing rule locks, 2-day weekly minimum protection, and Option 1 Consecutive Cut Bounce-Back
-        (verified against actual solo routes driven, including morning call-out backfills).
-      - Ranks 1..confirmed_routes            -> Driver (allocated to each wave's exact route count; Show = Wave - 30m)
+    Ranks scheduled Driver/ORE/ORE - Rider/Sweeper/Helper/On-Call pool for `target_day_header`:
+      - Standing rule locks, ORE ride-along protection, 2-day weekly minimum protection,
+        and Option 1 Consecutive Cut Bounce-Back.
+      - Ranks 1..confirmed_routes            -> Driver (or ORE if scheduled as ORE; Show = Wave - 30m)
       - Next round(routes * 0.10)            -> Sweeper (assigned Wave 1 Show Time = Wave 1 - 30m)
       - All remaining scheduled drivers      -> Helper (assigned Wave 1 Show Time; On-Call remains manual-only)
+      - Scheduled 'ORE - Rider' trainers     -> Preserved as 'ORE - Rider' on Wave 1 Show Time
     """
     sweeper_cap = int(round(confirmed_routes * 0.10))
     bounce_history = bounce_history or {}
@@ -279,13 +439,14 @@ def _compute_1730_roster_plan(
 
     day_prefix = target_day_header.split()[0]
     route_pool_candidates = []
+    ore_rider_candidates = []
 
     for _, row in week_sched_df.iterrows():
         name = str(row.get("Driver Name", "")).strip()
         if not name:
             continue
         curr_code = str(row.get(target_day_header, "")).strip()
-        if curr_code not in ["Driver", "Sweeper", "Helper", "On-Call"]:
+        if curr_code not in ["Driver", "ORE", "ORE - Rider", "Sweeper", "Helper", "On-Call"]:
             continue
 
         nm_lower = name.lower()
@@ -296,7 +457,8 @@ def _compute_1730_roster_plan(
 
         is_locked = (
             day_prefix in constraints["fixed_shifts"]
-            and constraints["fixed_shifts"][day_prefix] in ["Driver", "Sweeper", "Helper"]
+            and constraints["fixed_shifts"][day_prefix]
+            in ["Driver", "ORE", "ORE - Rider", "Sweeper", "Helper"]
         )
 
         other_shifts = sum(
@@ -307,7 +469,6 @@ def _compute_1730_roster_plan(
         )
         needs_min_shifts = 1 if other_shifts < 2 else 0
 
-        # Option 1 Bounce-Back evaluation (based on actual solo routes driven prior days)
         b_info = bounce_history.get(norm_nm, {})
         consec_cuts = int(b_info.get("consecutive_cuts", 0))
         is_bounce_protected = bool(b_info.get("is_protected", False))
@@ -319,6 +480,10 @@ def _compute_1730_roster_plan(
         effective_score = round(base_score - att_pen + bounce_boost, 1)
 
         reasons = []
+        if curr_code == "ORE":
+            reasons.append("ORE Trainee Route")
+        elif curr_code == "ORE - Rider":
+            reasons.append("ORE Driver-Trainer Ride-Along")
         if is_locked:
             reasons.append("Locked Standing Rule")
         if needs_min_shifts:
@@ -332,74 +497,89 @@ def _compute_1730_roster_plan(
         if att_pen > 0:
             reasons.append(f"-{att_pen}pt 30d Attendance")
 
-        route_pool_candidates.append(
-            {
-                "Driver Name": name,
-                "Current Status": curr_code,
-                "Other Shifts": other_shifts,
-                "Base Score": base_score,
-                "30d Att Penalty": att_pen,
-                "Effective Score": effective_score,
-                "_is_locked": 1 if is_locked else 0,
-                "_needs_min": needs_min_shifts,
-                "_bounce_prot": 1 if is_bounce_protected else 0,
-                "Priority Reason": ", ".join(reasons) if reasons else "Performance Rank",
-            }
-        )
+        rec = {
+            "Driver Name": name,
+            "Current Status": curr_code,
+            "Other Shifts": other_shifts,
+            "Base Score": base_score,
+            "30d Att Penalty": att_pen,
+            "Effective Score": effective_score,
+            "_is_locked": 1 if (is_locked or curr_code == "ORE") else 0,
+            "_needs_min": needs_min_shifts,
+            "_bounce_prot": 1 if is_bounce_protected else 0,
+            "Priority Reason": ", ".join(reasons) if reasons else "Performance Rank",
+        }
+        if curr_code == "ORE - Rider":
+            ore_rider_candidates.append(rec)
+        else:
+            route_pool_candidates.append(rec)
 
-    if not route_pool_candidates:
+    if not route_pool_candidates and not ore_rider_candidates:
         return pd.DataFrame()
 
     first_wave_time = wave_specs[0]["wave_time"]
     first_wave_show = wave_specs[0]["show_time"]
 
-    cand_df = pd.DataFrame(route_pool_candidates)
-    cand_df = cand_df.sort_values(
-        by=[
-            "_is_locked",
-            "_needs_min",
-            "_bounce_prot",
-            "Effective Score",
-            "Other Shifts",
-            "Driver Name",
-        ],
-        ascending=[False, False, False, False, True, True],
-    ).reset_index(drop=True)
+    if route_pool_candidates:
+        cand_df = pd.DataFrame(route_pool_candidates)
+        cand_df = cand_df.sort_values(
+            by=[
+                "_is_locked",
+                "_needs_min",
+                "_bounce_prot",
+                "Effective Score",
+                "Other Shifts",
+                "Driver Name",
+            ],
+            ascending=[False, False, False, False, True, True],
+        ).reset_index(drop=True)
 
-    wave_slot_assignments = []
-    for ws in wave_specs:
-        for _ in range(ws["routes"]):
-            wave_slot_assignments.append((ws["wave_time"], ws["show_time"]))
+        wave_slot_assignments = []
+        for ws in wave_specs:
+            for _ in range(ws["routes"]):
+                wave_slot_assignments.append((ws["wave_time"], ws["show_time"]))
 
-    new_statuses = []
-    assigned_waves = []
-    assigned_shows = []
+        new_statuses = []
+        assigned_waves = []
+        assigned_shows = []
 
-    for idx in range(len(cand_df)):
-        if idx < confirmed_routes:
-            new_statuses.append("Driver")
-            if idx < len(wave_slot_assignments):
-                w_val, s_val = wave_slot_assignments[idx]
+        for idx in range(len(cand_df)):
+            orig_status = str(cand_df.at[idx, "Current Status"]).strip()
+            if idx < confirmed_routes:
+                new_statuses.append("ORE" if orig_status == "ORE" else "Driver")
+                if idx < len(wave_slot_assignments):
+                    w_val, s_val = wave_slot_assignments[idx]
+                else:
+                    w_val, s_val = first_wave_time, first_wave_show
+                assigned_waves.append(w_val)
+                assigned_shows.append(s_val)
+            elif idx < confirmed_routes + sweeper_cap:
+                new_statuses.append("Sweeper")
+                assigned_waves.append(first_wave_time)
+                assigned_shows.append(first_wave_show)
             else:
-                w_val, s_val = first_wave_time, first_wave_show
-            assigned_waves.append(w_val)
-            assigned_shows.append(s_val)
-        elif idx < confirmed_routes + sweeper_cap:
-            new_statuses.append("Sweeper")
-            assigned_waves.append(first_wave_time)
-            assigned_shows.append(first_wave_show)
-        else:
-            # Default all remaining scheduled drivers to Helper (On-Call remains available for manual selection)
-            new_statuses.append("Helper")
-            assigned_waves.append(first_wave_time)
-            assigned_shows.append(first_wave_show)
+                new_statuses.append("Helper")
+                assigned_waves.append(first_wave_time)
+                assigned_shows.append(first_wave_show)
 
-    cand_df["Proposed Shift"] = new_statuses
-    cand_df["Wave Time"] = assigned_waves
-    cand_df["Show Time"] = assigned_shows
-    cand_df["Rank"] = cand_df.index + 1
+        cand_df["Proposed Shift"] = new_statuses
+        cand_df["Wave Time"] = assigned_waves
+        cand_df["Show Time"] = assigned_shows
+    else:
+        cand_df = pd.DataFrame()
 
-    return cand_df[
+    if ore_rider_candidates:
+        rider_df = pd.DataFrame(ore_rider_candidates).sort_values(by=["Driver Name"]).reset_index(drop=True)
+        rider_df["Proposed Shift"] = "ORE - Rider"
+        rider_df["Wave Time"] = first_wave_time
+        rider_df["Show Time"] = first_wave_show
+        combined_df = pd.concat([cand_df, rider_df], ignore_index=True)
+    else:
+        combined_df = cand_df
+
+    combined_df["Rank"] = combined_df.index + 1
+
+    return combined_df[
         [
             "Rank",
             "Driver Name",
@@ -419,9 +599,9 @@ def _compute_1730_roster_plan(
 def _sync_1730_plan_rows(plan_df: pd.DataFrame, wave_specs: list, wave_to_show: dict) -> pd.DataFrame:
     """
     Ensures Show Time (-30m) always matches each row's Proposed Shift and Wave Time:
-      - Sweepers & Helpers -> Wave 1 Time & Wave 1 Show Time
-      - Drivers            -> Selected Wave Time & (Wave Time - 30 min)
-      - On-Call / Off      -> Blank Wave & Show Time
+      - Sweepers, Helpers & ORE - Rider -> Wave 1 Time & Wave 1 Show Time
+      - Drivers & ORE                   -> Selected Wave Time & (Wave Time - 30 min)
+      - On-Call / Off                   -> Blank Wave & Show Time
     """
     first_wave_time = wave_specs[0]["wave_time"] if wave_specs else "10:40 AM"
     first_wave_show = wave_specs[0]["show_time"] if wave_specs else "10:10 AM"
@@ -430,10 +610,10 @@ def _sync_1730_plan_rows(plan_df: pd.DataFrame, wave_specs: list, wave_to_show: 
     for idx_p, r_p in synced.iterrows():
         sh_code = str(r_p.get("Proposed Shift", "")).strip()
         w_val = str(r_p.get("Wave Time", "")).strip()
-        if sh_code in ["Sweeper", "Helper"]:
+        if sh_code in ["Sweeper", "Helper", "ORE - Rider"]:
             synced.at[idx_p, "Wave Time"] = first_wave_time
             synced.at[idx_p, "Show Time"] = first_wave_show
-        elif sh_code == "Driver":
+        elif sh_code in ["Driver", "ORE"]:
             if not w_val or w_val not in wave_to_show:
                 w_val = first_wave_time
                 synced.at[idx_p, "Wave Time"] = w_val
@@ -449,21 +629,19 @@ def _build_1730_discord_notice(
 ) -> str:
     """
     Formats the 17:30 Confirmed Roster notice within Discord's 2,000-character limit.
-    Tags @everyone, omits headcounts, and shows all Sweepers and Helpers as regular
-    Drivers on Wave 1's showtime so only dispatch sees their internal designation.
-    Includes ON-CALL STANDBY only when a dispatcher manually sets someone to On-Call.
+    Shows Driver, ORE, ORE - Rider, Sweeper, and Helper in the Confirmed Drivers wave list
+    (placing Sweepers, Helpers, and ORE - Riders on Wave 1's showtime).
     """
     first_wave_time = wave_specs[0]["wave_time"] if wave_specs else "10:40 AM"
     first_wave_show = wave_specs[0]["show_time"] if wave_specs else "10:10 AM"
 
-    # Merge Driver, Sweeper, and Helper into the public driver list; place Sweepers/Helpers in Wave 1
     active_drivers_df = plan_df[
-        plan_df["Proposed Shift"].isin(["Driver", "Sweeper", "Helper"])
+        plan_df["Proposed Shift"].isin(["Driver", "ORE", "ORE - Rider", "Sweeper", "Helper"])
     ].copy()
     if not active_drivers_df.empty:
-        is_swp_or_hlp = active_drivers_df["Proposed Shift"].isin(["Sweeper", "Helper"])
-        active_drivers_df.loc[is_swp_or_hlp, "Wave Time"] = first_wave_time
-        active_drivers_df.loc[is_swp_or_hlp, "Show Time"] = first_wave_show
+        is_w1_support = active_drivers_df["Proposed Shift"].isin(["Sweeper", "Helper", "ORE - Rider"])
+        active_drivers_df.loc[is_w1_support, "Wave Time"] = first_wave_time
+        active_drivers_df.loc[is_w1_support, "Show Time"] = first_wave_show
 
     oncalls = sorted(
         plan_df[plan_df["Proposed Shift"] == "On-Call"]["Driver Name"].tolist(),
@@ -538,12 +716,10 @@ def _build_1730_discord_notice(
 
         return "\n".join(lines)
 
-    # Try clean bulleted layout first; fall back to compact inline layout if > 2000 chars
     msg = _render_notice(inline_names=False)
     if len(msg) > DISCORD_MAX_CHARS:
         msg = _render_notice(inline_names=True)
 
-    # Final hard safety guard so Discord never rejects a message for exceeding 2000 chars
     if len(msg) > DISCORD_MAX_CHARS:
         msg = msg[: DISCORD_MAX_CHARS - 25].rstrip() + "\n*(Truncated at 2000 chars)*"
 
@@ -574,7 +750,6 @@ def render_scheduler_tab():
     att_df = load_local_attendance_log()
     att_penalties = _get_30day_attendance_penalties(att_df)
 
-    # Load persisted 17:30 Discord Webhook URL (falls back to engine DISCORD_WEBHOOK_URL)
     saved_1730_webhook = str(
         weekly_targets.get(WEBHOOK_STORAGE_KEY, DISCORD_WEBHOOK_URL) or ""
     ).strip()
@@ -731,8 +906,8 @@ def render_scheduler_tab():
                 st.caption(
                     "Enter tomorrow's 17:30 finalized route count and number of waves (default 4 waves:"
                     " 10:40 AM, 10:55 AM, 11:00 AM, 11:15 AM). Show Times automatically calculate"
-                    " 30 minutes prior to each wave, Sweepers (+10%) and remaining Helpers match Wave 1's show time"
-                    " (and post as Wave 1 Drivers on Discord), and On-Call remains available for manual selection."
+                    " 30 minutes prior to each wave, Sweepers (+10%), ORE - Riders, and remaining Helpers match Wave 1's show time,"
+                    " and On-Call remains available for manual selection."
                     " Bounce-back rotation checks who actually drove a solo route on prior days (including call-out backfills)."
                 )
                 tomorrow_dt = get_local_date() + datetime.timedelta(days=1)
@@ -768,7 +943,7 @@ def render_scheduler_tab():
                     num_waves_sel = st.selectbox(
                         "Number of Waves",
                         options=list(range(1, 9)),
-                        index=3,  # Defaults to 4 waves
+                        index=3,
                         key=f"num_waves_{week_key}_{target_dh}",
                     )
 
@@ -819,7 +994,6 @@ def render_scheduler_tab():
 
                 soft_routes = int(input_1730_routes)
                 sweeper_target = int(round(soft_routes * 0.10))
-                total_active_needed = soft_routes + sweeper_target
 
                 if allocated_wave_routes != soft_routes:
                     st.warning(
@@ -840,14 +1014,14 @@ def render_scheduler_tab():
                     f"**Wave Breakdown:** {wave_summary_str}"
                 )
 
-                # Stateful 17:30 Plan management (supports wave reassignment + standalone auto-save)
                 plan_state_key = f"plan_1730_df_{target_date_iso}"
                 plan_sig_key = f"plan_1730_sig_{target_date_iso}"
                 wave_cfg_sig = tuple((w["wave_time"], w["routes"]) for w in wave_specs)
                 pool_sig = tuple(
                     (str(r.get("Driver Name", "")).strip(), str(r.get(target_dh, "")).strip())
                     for _, r in week_sched_df.iterrows()
-                    if str(r.get(target_dh, "")).strip() in ["Driver", "Sweeper", "Helper", "On-Call"]
+                    if str(r.get(target_dh, "")).strip()
+                    in ["Driver", "ORE", "ORE - Rider", "Sweeper", "Helper", "On-Call"]
                 )
                 current_plan_sig = (soft_routes, wave_cfg_sig, pool_sig)
 
@@ -900,11 +1074,14 @@ def render_scheduler_tab():
 
                     m1, m2, m3, m4, m5, m6 = st.columns(6)
                     m1.metric("Scheduled Pool", len(base_plan_df))
-                    m2.metric("Drivers", int((base_plan_df["Proposed Shift"] == "Driver").sum()))
+                    m2.metric(
+                        "Drivers / ORE",
+                        int(base_plan_df["Proposed Shift"].isin(["Driver", "ORE"]).sum()),
+                    )
                     m3.metric("Sweepers (+10%)", int((base_plan_df["Proposed Shift"] == "Sweeper").sum()))
                     m4.metric("Helpers (Default)", int((base_plan_df["Proposed Shift"] == "Helper").sum()))
-                    m5.metric("On-Call (Manual)", int((base_plan_df["Proposed Shift"] == "On-Call").sum()))
-                    m6.metric("Released / Off", int((base_plan_df["Proposed Shift"] == "Off").sum()))
+                    m5.metric("ORE - Riders", int((base_plan_df["Proposed Shift"] == "ORE - Rider").sum()))
+                    m6.metric("On-Call (Manual)", int((base_plan_df["Proposed Shift"] == "On-Call").sum()))
 
                     wave_cfg_hash = hashlib.md5(
                         str([(w["wave_time"], w["routes"]) for w in wave_specs]).encode("utf-8")
@@ -918,7 +1095,15 @@ def render_scheduler_tab():
                             "Current Status": st.column_config.TextColumn("Was", disabled=True, width="small"),
                             "Proposed Shift": st.column_config.SelectboxColumn(
                                 "17:30 Assignment",
-                                options=["Driver", "Sweeper", "Helper", "On-Call", "Off"],
+                                options=[
+                                    "Driver",
+                                    "ORE",
+                                    "ORE - Rider",
+                                    "Sweeper",
+                                    "Helper",
+                                    "On-Call",
+                                    "Off",
+                                ],
                                 width="small",
                             ),
                             "Wave Time": st.column_config.SelectboxColumn(
@@ -942,15 +1127,15 @@ def render_scheduler_tab():
                         key=f"plan_editor_{week_key}_{target_dh}_{soft_routes}_{wave_cfg_hash}",
                     )
 
-                    # Sync Show Times after any manual shift or wave reassignment, and auto-save standalone file
                     synced_plan = _sync_1730_plan_rows(edited_plan, wave_specs, wave_to_show)
                     if not synced_plan.equals(base_plan_df):
                         st.session_state[plan_state_key] = synced_plan
                         save_1730_roster_to_storage(synced_plan, target_date_iso)
                         st.rerun()
 
-                    # Per-wave over/under capacity warning check (Drivers assigned vs. configured routes)
-                    assigned_drivers_only = synced_plan[synced_plan["Proposed Shift"] == "Driver"]
+                    assigned_drivers_only = synced_plan[
+                        synced_plan["Proposed Shift"].isin(["Driver", "ORE"])
+                    ]
                     wave_imbalances = []
                     for ws in wave_specs:
                         w_time = ws["wave_time"]
@@ -969,7 +1154,6 @@ def render_scheduler_tab():
                             + " | ".join(wave_imbalances)
                         )
 
-                    # Persistent Discord Webhook input & save block
                     wh_c1, wh_c2 = st.columns([3.5, 1])
                     with wh_c1:
                         wh_1730_input = st.text_input(
@@ -1063,7 +1247,7 @@ def render_scheduler_tab():
                         )
                 else:
                     st.warning(
-                        f"No drivers are currently scheduled as Driver, Sweeper, Helper, or On-Call on {target_dh}."
+                        f"No drivers are currently scheduled as Driver, ORE, ORE - Rider, Sweeper, Helper, or On-Call on {target_dh}."
                     )
 
         # KPI Summary Bar
@@ -1073,7 +1257,17 @@ def render_scheduler_tab():
             else 0
         )
         total_drivers_wk = (
-            sum((week_sched_df[dh] == "Driver").sum() for dh in day_headers)
+            sum(week_sched_df[dh].isin(ROUTE_DRIVER_CODES).sum() for dh in day_headers)
+            if not week_sched_df.empty
+            else 0
+        )
+        total_ore_wk = (
+            sum((week_sched_df[dh] == "ORE").sum() for dh in day_headers)
+            if not week_sched_df.empty
+            else 0
+        )
+        total_rider_wk = (
+            sum((week_sched_df[dh] == "ORE - Rider").sum() for dh in day_headers)
             if not week_sched_df.empty
             else 0
         )
@@ -1084,13 +1278,14 @@ def render_scheduler_tab():
                 if sum(str(r.get(dh, "")).strip() in WORK_CODES for dh in day_headers) > 4:
                     ot_drivers += 1
 
-        sk1, sk2, sk3, sk4 = st.columns(4)
+        sk1, sk2, sk3, sk4, sk5 = st.columns(5)
         sk1.metric("Rostered Team Size", len(week_sched_df))
         sk2.metric("Weekly Drivers vs. Req", f"{int(total_drivers_wk)} / {int(total_req_wk)}")
         sk3.metric("Total Work Shifts", int(total_shifts))
-        sk4.metric("Overtime Risk (>4 Shifts)", ot_drivers)
+        sk4.metric("ORE / Trainer Shifts", f"{int(total_ore_wk)} / {int(total_rider_wk)}")
+        sk5.metric("Overtime Risk (>4 Shifts)", ot_drivers)
 
-        # Daily Breakdown: Scheduled Drivers vs. Required + Role Breakdown
+        # Daily Breakdown: Scheduled Drivers (incl. ORE) vs. Required + Role Breakdown
         if not week_sched_df.empty:
             st.markdown("#### 📊 Daily Coverage & Shift Breakdown")
             cov_cols = st.columns(7)
@@ -1098,13 +1293,16 @@ def render_scheduler_tab():
             for i, dh in enumerate(day_headers):
                 day_series = week_sched_df[dh].fillna("").astype(str).str.strip()
                 req_cnt = int(expected_routes_dict.get(dh, DEFAULT_EXPECTED_ROUTES))
-                drv_cnt = int((day_series == "Driver").sum())
+                std_drv_cnt = int((day_series == "Driver").sum())
+                ore_cnt = int((day_series == "ORE").sum())
+                rider_cnt = int((day_series == "ORE - Rider").sum())
+                drv_cnt = std_drv_cnt + ore_cnt
                 swp_cnt = int((day_series == "Sweeper").sum())
                 hlp_cnt = int((day_series == "Helper").sum())
                 ops_am_cnt = int((day_series == "OPS-AM").sum())
                 ops_pm_cnt = int((day_series == "OPS-PM").sum())
                 oncall_cnt = int((day_series == "On-Call").sum())
-                off_cnt = int(day_series.isin(["Off", "Rqst Off"]).sum())
+                off_cnt = int(day_series.isin(["Off", "🚫 Off", "Rqst Off"]).sum())
                 delta_cnt = drv_cnt - req_cnt
 
                 with cov_cols[i]:
@@ -1114,8 +1312,9 @@ def render_scheduler_tab():
                         delta=f"{delta_cnt:+d}" if delta_cnt != 0 else "On Target",
                         delta_color="normal" if delta_cnt >= 0 else "inverse",
                     )
+                    ore_tag = f" | ORE: **{ore_cnt}**/**{rider_cnt}**" if (ore_cnt or rider_cnt) else ""
                     st.caption(
-                        f"Swp: **{swp_cnt}** | OC: **{oncall_cnt}** | Hlp: **{hlp_cnt}**"
+                        f"Swp: **{swp_cnt}** | Hlp: **{hlp_cnt}**{ore_tag}"
                     )
 
                 breakdown_rows.append(
@@ -1123,6 +1322,8 @@ def render_scheduler_tab():
                         "Day": dh,
                         "Drivers (Sched / Req)": f"{drv_cnt} / {req_cnt}",
                         "Driver Delta": f"{delta_cnt:+d}" if delta_cnt != 0 else "0",
+                        "ORE (Trainee)": ore_cnt,
+                        "ORE - Rider (Trainer)": rider_cnt,
                         "Sweepers": swp_cnt,
                         "On-Call": oncall_cnt,
                         "Helpers": hlp_cnt,
@@ -1178,6 +1379,9 @@ def render_scheduler_tab():
         pdf_btn_placeholder = act4.empty()
 
         if not week_sched_df.empty:
+            week_sched_df["Rule Basis"] = week_sched_df["Driver Name"].apply(
+                lambda n: _format_rule_basis_summary(standing_rules, n)
+            )
             week_sched_df["Total Shifts"] = week_sched_df.apply(
                 lambda r: sum(str(r.get(dh, "")).strip() in WORK_CODES for dh in day_headers),
                 axis=1,
@@ -1186,8 +1390,12 @@ def render_scheduler_tab():
                 lambda cnt: "⚠️ OT (>40h)" if cnt > 4 else ""
             )
 
+            display_cols = ["Driver Name", "Rule Basis"] + day_headers + ["Total Shifts", "OT Alert"]
+            editor_df = week_sched_df[display_cols].copy()
+
             col_cfg = {
                 "Driver Name": st.column_config.TextColumn("Driver Name", disabled=True, width="medium"),
+                "Rule Basis": st.column_config.TextColumn("Rule Basis", disabled=True, width="medium"),
                 "Total Shifts": st.column_config.NumberColumn("Shifts", disabled=True, width="small"),
                 "OT Alert": st.column_config.TextColumn("Status", disabled=True, width="small"),
             }
@@ -1195,12 +1403,36 @@ def render_scheduler_tab():
                 col_cfg[dh] = st.column_config.SelectboxColumn(dh, options=SHIFT_OPTIONS, width="small")
 
             edited_sched = st.data_editor(
-                week_sched_df,
+                editor_df,
                 column_config=col_cfg,
                 use_container_width=True,
                 hide_index=True,
                 key=f"sched_editor_{week_key}",
             )
+
+            # Check for any shift scheduled on a driver's Standing 'Cannot Work' blackout day
+            blackout_conflicts = []
+            for _, r_chk in edited_sched.iterrows():
+                d_nm = str(r_chk.get("Driver Name", "")).strip()
+                c_info = get_driver_rule_constraints(standing_rules, d_nm)
+                blk_days = c_info["blocked_days"]
+                if not blk_days:
+                    continue
+                for dh in day_headers:
+                    d_pref = dh.split()[0]
+                    val_chk = str(r_chk.get(dh, "")).strip()
+                    if d_pref in blk_days and val_chk in WORK_CODES:
+                        blackout_conflicts.append(f"**{d_nm}** on **{dh}** ({val_chk})")
+
+            if blackout_conflicts:
+                st.warning(
+                    "⚠️ **Standing Day-Off Conflict Detected:** "
+                    + ", ".join(blackout_conflicts)
+                    + " — these days are marked as **Cannot Work (🚫 Off)** in Standing Rules."
+                )
+
+            with st.expander("🎨 Color-Coded Schedule Matrix (Standing Rules vs. Auto-Assigned & ORE)", expanded=True):
+                _render_color_coded_schedule_matrix(edited_sched, day_headers, standing_rules)
 
             pdf_filename = (
                 f"Week {wk_num:02d} Schedule "
@@ -1326,7 +1558,7 @@ def render_scheduler_tab():
             st.markdown("### 🔒 Standing / Fixed Weekly Schedule Rules")
             st.caption(
                 "Add multiple recurring rules per team member: fixed days (e.g., Mon/Tue OPS-AM),"
-                " weekly shift quotas (e.g., 2 days OPS-AM + 2 days Driver), or 'Cannot Work' blackout days."
+                " weekly shift quotas (e.g., 2 days OPS-AM + 2 days Driver), or 'Cannot Work' blackout days (marked 🚫 Off)."
             )
 
             driver_names = (
@@ -1344,6 +1576,8 @@ def render_scheduler_tab():
                 "Rule Shift / Constraint Type",
                 options=[
                     "Driver",
+                    "ORE",
+                    "ORE - Rider",
                     "OPS-AM",
                     "OPS-PM",
                     "Sweeper",
@@ -1357,7 +1591,7 @@ def render_scheduler_tab():
             if rule_shift == "Cannot Work":
                 rule_mode = "Fixed Days"
                 rule_days = st.multiselect(
-                    "Days Team Member CANNOT Work (Blackout Days)",
+                    "Days Team Member CANNOT Work (Blackout Days — Marked 🚫 Off)",
                     options=DAY_PREFIXES,
                     key="rule_blocked_days_sel",
                 )
@@ -1412,7 +1646,6 @@ def render_scheduler_tab():
                     )
                     existing_rules = list(existing_entry.get("rules", []))
 
-                    # Prevent duplicate identical Fixed Days / Cannot Work entries on overlapping days
                     if rule_mode == "Fixed Days":
                         for r_item in existing_rules:
                             if r_item.get("mode") == "Fixed Days":
@@ -1425,7 +1658,6 @@ def render_scheduler_tab():
                             if not (r_item.get("mode") == "Fixed Days" and not r_item.get("days"))
                         ]
                     elif rule_mode == "Weekly Quota":
-                        # Update existing quota rule for the same shift if present, otherwise append
                         existing_rules = [
                             r_item
                             for r_item in existing_rules
@@ -1472,7 +1704,7 @@ def render_scheduler_tab():
                         r_shift = r_item.get("shift", "")
                         r_mode = r_item.get("mode", "Fixed Days")
                         if r_shift == "Cannot Work":
-                            pattern_desc = f"🚫 Cannot Work: {', '.join(r_item.get('days', []))}"
+                            pattern_desc = f"🚫 Cannot Work (🚫 Off): {', '.join(r_item.get('days', []))}"
                         elif r_mode == "Fixed Days":
                             lock_tag = " (Locked Only)" if r_item.get("lock_only_fixed_days") else ""
                             pattern_desc = f"Fixed: {', '.join(r_item.get('days', []))}{lock_tag}"
