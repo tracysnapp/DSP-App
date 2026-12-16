@@ -66,6 +66,47 @@ WAVE_ROUTE_COUNT_OPTIONS = list(range(1, 16))
 DEFAULT_WAVE_TIMES = ["10:40 AM", "10:55 AM", "11:00 AM", "11:15 AM"]
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def _cached_load_scheduler_metadata():
+    """Caches PTO, standing rules, weekly targets, and attendance log to avoid repeated GCS reads per click."""
+    pto_df = load_long_range_pto_storage()
+    standing_rules = normalize_standing_rules(load_standing_schedules_storage())
+    weekly_targets = load_weekly_targets_storage()
+    att_df = load_local_attendance_log()
+    return pto_df, standing_rules, weekly_targets, att_df
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _cached_load_week_schedule(yr: int, wk_num: int):
+    """Caches weekly schedule GCS/disk lookup for 30s; cleared immediately on save."""
+    return load_local_schedule(year=yr, week_num=wk_num)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_generate_schedule_pdf(
+    sched_json: str,
+    day_dates_tuple: tuple,
+    day_headers_tuple: tuple,
+    week_num: int,
+    revision_label: str,
+) -> bytes:
+    """Caches ReportLab PDF rendering keyed by schedule content hash."""
+    df = pd.read_json(sched_json, orient="split") if sched_json else pd.DataFrame()
+    return generate_schedule_pdf(
+        schedule_df=df,
+        day_dates=list(day_dates_tuple),
+        day_headers=list(day_headers_tuple),
+        week_num=week_num,
+        revision_label=revision_label,
+    )
+
+
+def _invalidate_scheduler_caches():
+    _cached_load_scheduler_metadata.clear()
+    _cached_load_week_schedule.clear()
+    _cached_generate_schedule_pdf.clear()
+
+
 def _get_amazon_week_details(ref_date: datetime.date = None):
     """
     Calculates Amazon Sunday-Saturday week year, week number, date list, headers, and range label.
@@ -237,7 +278,7 @@ def _get_30day_attendance_penalties(att_df: pd.DataFrame) -> dict:
         pts = 0
         if "NCNS" in inf or "NO-CALL" in inf:
             pts = 15
-        elif "CALL-OUT" in inf or "CALL OUT" in inf:
+        elif "CALL-OUT" in inf or "CALL OUT" in inf or "CALLOUT" in inf:
             pts = 6
         elif "LATE" in inf:
             pts = 2
@@ -246,21 +287,32 @@ def _get_30day_attendance_penalties(att_df: pd.DataFrame) -> dict:
     return penalties
 
 
-def _format_rule_basis_summary(standing_rules: dict, driver_name: str) -> str:
-    """Builds a compact badge string indicating if a driver has Standing Rules vs Auto-Scheduler."""
-    c_info = get_driver_rule_constraints(standing_rules, driver_name)
+def _build_constraints_lookup(standing_rules: dict) -> dict:
+    """Pre-computes constraints for every driver in standing_rules once per render."""
+    lookup = {}
+    if not standing_rules:
+        return lookup
+    for dn_key in standing_rules:
+        lookup[dn_key] = get_driver_rule_constraints(standing_rules, dn_key)
+    return lookup
+
+
+def _format_rule_basis_from_constraints(c_info: dict) -> str:
+    """Builds a compact badge string from pre-computed constraint info."""
+    if not c_info:
+        return "⚡ Auto / Manual"
     parts = []
-    if c_info["fixed_shifts"]:
+    if c_info.get("fixed_shifts"):
         days_str = "/".join(
             [d for d in DAY_PREFIXES if d in c_info["fixed_shifts"]]
         )
         parts.append(f"🔒 Fixed ({days_str})")
-    if c_info["quota_rules"]:
+    if c_info.get("quota_rules"):
         q_str = ", ".join(
             [f"{q['days_per_week']}d {q['shift']}" for q in c_info["quota_rules"]]
         )
         parts.append(f"🔒 Quota ({q_str})")
-    if c_info["blocked_days"]:
+    if c_info.get("blocked_days"):
         blk_str = "/".join(
             [d for d in DAY_PREFIXES if d in c_info["blocked_days"]]
         )
@@ -268,15 +320,41 @@ def _format_rule_basis_summary(standing_rules: dict, driver_name: str) -> str:
     return " | ".join(parts) if parts else "⚡ Auto / Manual"
 
 
+def _build_pto_date_lookup(pto_df: pd.DataFrame, day_dates: list) -> dict:
+    """Pre-indexes PTO ranges into {driver_lower: set_of_day_indices} in a single pass."""
+    pto_lookup = {}
+    if pto_df is None or pto_df.empty or "Driver Name" not in pto_df.columns:
+        return pto_lookup
+
+    week_start = day_dates[0]
+    week_end = day_dates[-1]
+    for _, p_row in pto_df.iterrows():
+        dn = str(p_row.get("Driver Name", "")).strip().lower()
+        if not dn:
+            continue
+        try:
+            s_dt = pd.to_datetime(p_row["Start Date"]).date()
+            e_dt = pd.to_datetime(p_row["End Date"]).date()
+        except Exception:
+            continue
+        if e_dt < week_start or s_dt > week_end:
+            continue
+        day_set = pto_lookup.setdefault(dn, set())
+        for i, d_obj in enumerate(day_dates):
+            if s_dt <= d_obj <= e_dt:
+                day_set.add(i)
+    return pto_lookup
+
+
 def _render_color_coded_schedule_matrix(
     sched_df: pd.DataFrame,
     day_headers: list,
-    standing_rules: dict,
+    constraints_lookup: dict,
 ):
     """
     Renders a visual HTML matrix that distinguishes:
       - Standing Rule Shifts (bold indigo border/font with 🔒)
-      - Standing Blackout Days (red strikethrough '🚫 Off')
+      - Standing Blackout Days (red '🚫 Off', or warning badge if manually overridden)
       - ORE & ORE - Rider (purple/violet highlight for trainee/trainer pairs)
       - Auto-Scheduled / Manual shifts (clean standard font)
     """
@@ -285,26 +363,27 @@ def _render_color_coded_schedule_matrix(
 
     th_cells = "".join(
         [
-            f"<th style='padding:6px 8px; background:#1f2937; color:#fff; text-align:left; border:1px solid #374151;'>Driver Name</th>",
-            f"<th style='padding:6px 8px; background:#1f2937; color:#fff; text-align:left; border:1px solid #374151;'>Rule Basis</th>",
+            "<th style='padding:6px 8px; background:#1f2937; color:#fff; text-align:left; border:1px solid #374151;'>Driver Name</th>",
+            "<th style='padding:6px 8px; background:#1f2937; color:#fff; text-align:left; border:1px solid #374151;'>Rule Basis</th>",
         ]
         + [
             f"<th style='padding:6px 6px; background:#1f2937; color:#fff; text-align:center; border:1px solid #374151;'>{html.escape(dh)}</th>"
             for dh in day_headers
         ]
         + [
-            f"<th style='padding:6px 6px; background:#1f2937; color:#fff; text-align:center; border:1px solid #374151;'>Shifts</th>"
+            "<th style='padding:6px 6px; background:#1f2937; color:#fff; text-align:center; border:1px solid #374151;'>Shifts</th>"
         ]
     )
 
+    empty_c = {"fixed_shifts": {}, "blocked_days": set(), "quota_rules": []}
     body_rows = []
     for idx, row in sched_df.iterrows():
         d_name = str(row.get("Driver Name", "")).strip()
-        c_info = get_driver_rule_constraints(standing_rules, d_name)
+        c_info = constraints_lookup.get(d_name.lower(), empty_c)
         fixed_map = c_info["fixed_shifts"]
         blocked_set = c_info["blocked_days"]
         quota_shifts = {q["shift"] for q in c_info["quota_rules"]}
-        basis_txt = _format_rule_basis_summary(standing_rules, d_name)
+        basis_txt = _format_rule_basis_from_constraints(c_info)
 
         bg_row = "#ffffff" if idx % 2 == 0 else "#f9fafb"
         tds = [
@@ -338,13 +417,12 @@ def _render_color_coded_schedule_matrix(
                 cell_color = "#b91c1c"
                 font_weight = "700"
                 display_val = "🚫 Off"
-            elif is_blocked_day and val in WORK_CODES:
-                # Conflict warning highlight
-                cell_bg = "#fee2e2"
-                cell_color = "#991b1b"
+            elif is_blocked_day and val in WORK_CODES + ["On-Call"]:
+                cell_bg = "#fef3c7"
+                cell_color = "#92400e"
                 font_weight = "800"
-                border_css = "2px solid #dc2626"
-                display_val = f"⚠️ {html.escape(val)}"
+                border_css = "2px dashed #d97706"
+                display_val = f"✋ {html.escape(val)}"
             elif val == "ORE":
                 cell_bg = "#f3e8ff"
                 cell_color = "#6b21a8"
@@ -386,6 +464,7 @@ def _render_color_coded_schedule_matrix(
     legend_html = (
         "<div style='font-size:12px; margin-bottom:6px; color:#374151;'>"
         "<span style='border:2px solid #2563eb; padding:1px 6px; border-radius:4px; font-weight:800; margin-right:8px;'>🔒 Bold Blue Border = Standing Rule</span>"
+        "<span style='border:2px dashed #d97706; background:#fef3c7; color:#92400e; padding:1px 6px; border-radius:4px; font-weight:800; margin-right:8px;'>✋ Dashed Amber = Manual Override on Standing Off</span>"
         "<span style='background:#f3e8ff; color:#6b21a8; padding:1px 6px; border-radius:4px; font-weight:700; margin-right:8px;'>ORE / ORE - Rider = Ride-Along Pair</span>"
         "<span style='background:#fef2f2; color:#b91c1c; padding:1px 6px; border-radius:4px; font-weight:700; margin-right:8px;'>🚫 Off = Standing Day Off</span>"
         "<span>Plain Text = Auto-Scheduled / Manual</span>"
@@ -411,18 +490,14 @@ def _compute_1730_roster_plan(
     wave_to_show: dict,
     confirmed_routes: int,
     drivers_df: pd.DataFrame,
-    standing_rules: dict,
+    constraints_lookup: dict,
     att_penalties: dict,
     bounce_history: dict = None,
 ) -> pd.DataFrame:
     """
-    Ranks scheduled Driver/ORE/ORE - Rider/Sweeper/Helper/On-Call pool for `target_day_header`:
-      - Standing rule locks, ORE ride-along protection, 2-day weekly minimum protection,
-        and Option 1 Consecutive Cut Bounce-Back.
-      - Ranks 1..confirmed_routes            -> Driver (or ORE if scheduled as ORE; Show = Wave - 30m)
-      - Next round(routes * 0.10)            -> Sweeper (assigned Wave 1 Show Time = Wave 1 - 30m)
-      - All remaining scheduled drivers      -> Helper (assigned Wave 1 Show Time; On-Call remains manual-only)
-      - Scheduled 'ORE - Rider' trainers     -> Preserved as 'ORE - Rider' on Wave 1 Show Time
+    Ranks scheduled Driver/ORE/ORE - Rider/Sweeper/Helper/On-Call pool for `target_day_header`.
+    Honors manual overrides on standing 'Cannot Work' days whenever the driver is explicitly
+    scheduled onto an active work/standby code in the weekly schedule grid.
     """
     sweeper_cap = int(round(confirmed_routes * 0.10))
     bounce_history = bounce_history or {}
@@ -440,6 +515,7 @@ def _compute_1730_roster_plan(
     day_prefix = target_day_header.split()[0]
     route_pool_candidates = []
     ore_rider_candidates = []
+    empty_c = {"blocked_days": set(), "fixed_shifts": {}}
 
     for _, row in week_sched_df.iterrows():
         name = str(row.get("Driver Name", "")).strip()
@@ -451,12 +527,12 @@ def _compute_1730_roster_plan(
 
         nm_lower = name.lower()
         norm_nm = _normalize_person_name(name)
-        constraints = get_driver_rule_constraints(standing_rules, nm_lower)
-        if day_prefix in constraints["blocked_days"]:
-            continue
+        constraints = constraints_lookup.get(nm_lower, empty_c)
+        is_manual_override_of_blocked = day_prefix in constraints["blocked_days"]
 
         is_locked = (
-            day_prefix in constraints["fixed_shifts"]
+            not is_manual_override_of_blocked
+            and day_prefix in constraints["fixed_shifts"]
             and constraints["fixed_shifts"][day_prefix]
             in ["Driver", "ORE", "ORE - Rider", "Sweeper", "Helper"]
         )
@@ -480,6 +556,8 @@ def _compute_1730_roster_plan(
         effective_score = round(base_score - att_pen + bounce_boost, 1)
 
         reasons = []
+        if is_manual_override_of_blocked:
+            reasons.append("Manual Override (Standing Off)")
         if curr_code == "ORE":
             reasons.append("ORE Trainee Route")
         elif curr_code == "ORE - Rider":
@@ -744,10 +822,8 @@ def render_scheduler_tab():
         drivers_df = load_local_drivers()
         st.session_state["drivers_df"] = drivers_df
 
-    pto_df = load_long_range_pto_storage()
-    standing_rules = normalize_standing_rules(load_standing_schedules_storage())
-    weekly_targets = load_weekly_targets_storage()
-    att_df = load_local_attendance_log()
+    pto_df, standing_rules, weekly_targets, att_df = _cached_load_scheduler_metadata()
+    constraints_lookup = _build_constraints_lookup(standing_rules)
     att_penalties = _get_30day_attendance_penalties(att_df)
 
     saved_1730_webhook = str(
@@ -812,6 +888,7 @@ def render_scheduler_tab():
             if st.button("💾 Save Route Targets", type="primary"):
                 weekly_targets[week_key] = new_targets
                 if save_weekly_targets_storage(weekly_targets):
+                    _invalidate_scheduler_caches()
                     st.toast("Weekly route targets saved!", icon="🎯")
                     st.rerun()
                 else:
@@ -827,8 +904,8 @@ def render_scheduler_tab():
             for i, dh in enumerate(day_headers)
         }
 
-        # Load or Initialize Week Schedule
-        raw_sched = load_local_schedule(year=yr, week_num=wk_num)
+        # Load or Initialize Week Schedule (cached for 30s)
+        raw_sched = _cached_load_week_schedule(yr, wk_num)
         active_drivers = (
             drivers_df[drivers_df["Status"].astype(str).str.upper() != "INACTIVE"][
                 "Driver Name"
@@ -855,12 +932,21 @@ def render_scheduler_tab():
             key=lambda n: n.split()[0].upper() if n else "",
         )
 
+        pto_lookup = _build_pto_date_lookup(pto_df, day_dates)
+
         for name in all_names:
             if not name:
                 continue
+            dn_low = name.lower()
             row_dict = {"Driver Name": name}
-            src_row = existing_lookup.get(name.lower())
+            src_row = existing_lookup.get(dn_low)
+            pto_day_indices = pto_lookup.get(dn_low, set())
+
             for i, dh in enumerate(day_headers):
+                if i in pto_day_indices:
+                    row_dict[dh] = "Rqst Off"
+                    continue
+
                 prefix = DAY_PREFIXES[i]
                 val = ""
                 if src_row is not None:
@@ -870,22 +956,6 @@ def render_scheduler_tab():
                         val = str(src_row[prefix]).strip()
                 if val.lower() in ["nan", "none"]:
                     val = ""
-
-                # Overlay approved Long-Range PTO
-                if pto_df is not None and not pto_df.empty:
-                    d_pto = pto_df[
-                        pto_df["Driver Name"].astype(str).str.strip().str.lower() == name.lower()
-                    ]
-                    for _, p_row in d_pto.iterrows():
-                        try:
-                            s_dt = pd.to_datetime(p_row["Start Date"]).date()
-                            e_dt = pd.to_datetime(p_row["End Date"]).date()
-                            if s_dt <= day_dates[i] <= e_dt:
-                                val = "Rqst Off"
-                                break
-                        except Exception:
-                            continue
-
                 row_dict[dh] = val
             sched_rows.append(row_dict)
 
@@ -903,352 +973,361 @@ def render_scheduler_tab():
                 "🌆 17:30 Soft-Finalized Route Reduction, Wave Show Times & Sweeper Roster",
                 expanded=False,
             ):
-                st.caption(
-                    "Enter tomorrow's 17:30 finalized route count and number of waves (default 4 waves:"
-                    " 10:40 AM, 10:55 AM, 11:00 AM, 11:15 AM). Show Times automatically calculate"
-                    " 30 minutes prior to each wave, Sweepers (+10%), ORE - Riders, and remaining Helpers match Wave 1's show time,"
-                    " and On-Call remains available for manual selection."
-                    " Bounce-back rotation checks who actually drove a solo route on prior days (including call-out backfills)."
-                )
-                tomorrow_dt = get_local_date() + datetime.timedelta(days=1)
-                default_day_idx = 0
-                for idx_d, d_obj in enumerate(day_dates):
-                    if d_obj == tomorrow_dt:
-                        default_day_idx = idx_d
-                        break
-
-                rc1, rc2 = st.columns([1.2, 2.8])
-                with rc1:
-                    target_dh = st.selectbox(
-                        "Target Operating Day",
-                        options=day_headers,
-                        index=default_day_idx,
-                        key=f"cut_day_{week_key}",
-                    )
-                    target_day_idx = day_headers.index(target_dh)
-                    target_date_obj = day_dates[target_day_idx]
-                    target_date_iso = target_date_obj.strftime("%Y-%m-%d")
-
-                    default_rt_cnt = int(
-                        expected_routes_dict.get(target_dh, DEFAULT_EXPECTED_ROUTES)
-                    )
-                    input_1730_routes = st.number_input(
-                        "17:30 Finalized Route Count",
-                        min_value=1,
-                        max_value=120,
-                        value=max(1, default_rt_cnt),
-                        step=1,
-                        key=f"final_rt_cnt_{week_key}_{target_dh}",
-                    )
-                    num_waves_sel = st.selectbox(
-                        "Number of Waves",
-                        options=list(range(1, 9)),
-                        index=3,
-                        key=f"num_waves_{week_key}_{target_dh}",
-                    )
-
-                wave_state_key = f"wave_cfg_state_{week_key}_{target_dh}"
-                sig_key = f"wave_cfg_sig_{week_key}_{target_dh}"
-                current_sig = (int(input_1730_routes), int(num_waves_sel))
-
-                if (
-                    wave_state_key not in st.session_state
-                    or st.session_state.get(sig_key) != current_sig
-                ):
-                    st.session_state[wave_state_key] = _build_default_wave_table(
-                        int(input_1730_routes), int(num_waves_sel)
-                    )
-                    st.session_state[sig_key] = current_sig
-
-                with rc2:
-                    st.markdown("**Wave Times & Per-Wave Driver Counts (5-Min Increments / 1–15 Drivers):**")
-                    edited_wave_cfg = st.data_editor(
-                        st.session_state[wave_state_key],
-                        num_rows="fixed",
-                        column_config={
-                            "Wave": st.column_config.TextColumn("Wave", disabled=True, width="small"),
-                            "Wave Time": st.column_config.SelectboxColumn(
-                                "Amazon Wave Time",
-                                options=WAVE_TIME_OPTIONS,
-                                default="10:40 AM",
-                                required=True,
-                                width="medium",
-                            ),
-                            "Routes": st.column_config.SelectboxColumn(
-                                "Drivers / Routes",
-                                options=WAVE_ROUTE_COUNT_OPTIONS,
-                                default=10,
-                                required=True,
-                                width="small",
-                            ),
-                        },
-                        use_container_width=True,
-                        hide_index=True,
-                        key=f"wave_editor_{week_key}_{target_dh}_{int(input_1730_routes)}_{int(num_waves_sel)}",
-                    )
-
-                wave_specs, wave_to_show, allocated_wave_routes = _parse_wave_config_df(edited_wave_cfg)
-                wave_list = [ws["wave_time"] for ws in wave_specs]
-                first_wave_time = wave_specs[0]["wave_time"]
-                first_wave_show = wave_specs[0]["show_time"]
-
-                soft_routes = int(input_1730_routes)
-                sweeper_target = int(round(soft_routes * 0.10))
-
-                if allocated_wave_routes != soft_routes:
-                    st.warning(
-                        f"⚠️ Per-wave driver sum (**{allocated_wave_routes}**) differs from 17:30 Finalized Route Count (**{soft_routes}**)."
-                        f" Adjust wave dropdowns above so they match (**{soft_routes - allocated_wave_routes:+d}**)."
-                    )
-
-                wave_summary_str = " | ".join(
-                    [
-                        f"{ws['wave_label']} ({ws['wave_time']}, **{ws['routes']}** rts) → Show **{ws['show_time']}**"
-                        for ws in wave_specs
-                    ]
-                )
-                st.info(
-                    f"**17:30 Finalized Routes:** **{soft_routes}** | **Sweepers (+10%):** **{sweeper_target}**"
-                    f" (Show: **{first_wave_show}**, same as Wave 1) | **Remaining Pool:** **Helper (Default)**"
-                    f" | **On-Call:** **Manual Only**\n\n"
-                    f"**Wave Breakdown:** {wave_summary_str}"
+                enable_1730 = st.toggle(
+                    "Enable 17:30 Roster Calculation (turn off while editing the weekly grid for fastest response)",
+                    value=False,
+                    key=f"enable_1730_{week_key}",
                 )
 
-                plan_state_key = f"plan_1730_df_{target_date_iso}"
-                plan_sig_key = f"plan_1730_sig_{target_date_iso}"
-                wave_cfg_sig = tuple((w["wave_time"], w["routes"]) for w in wave_specs)
-                pool_sig = tuple(
-                    (str(r.get("Driver Name", "")).strip(), str(r.get(target_dh, "")).strip())
-                    for _, r in week_sched_df.iterrows()
-                    if str(r.get(target_dh, "")).strip()
-                    in ["Driver", "ORE", "ORE - Rider", "Sweeper", "Helper", "On-Call"]
-                )
-                current_plan_sig = (soft_routes, wave_cfg_sig, pool_sig)
-
-                ctrl_c1, ctrl_c2 = st.columns([3, 1])
-                with ctrl_c2:
-                    reset_1730_btn = st.button(
-                        "🔄 Recompute Order of Merit",
-                        use_container_width=True,
-                        key=f"reset_1730_{target_date_iso}",
+                if enable_1730:
+                    st.caption(
+                        "Enter tomorrow's 17:30 finalized route count and number of waves (default 4 waves:"
+                        " 10:40 AM, 10:55 AM, 11:00 AM, 11:15 AM). Show Times automatically calculate"
+                        " 30 minutes prior to each wave, Sweepers (+10%), ORE - Riders, and remaining Helpers match Wave 1's show time,"
+                        " and On-Call remains available for manual selection."
+                        " Bounce-back rotation checks who actually drove a solo route on prior days (including call-out backfills)."
                     )
+                    tomorrow_dt = get_local_date() + datetime.timedelta(days=1)
+                    default_day_idx = 0
+                    for idx_d, d_obj in enumerate(day_dates):
+                        if d_obj == tomorrow_dt:
+                            default_day_idx = idx_d
+                            break
 
-                if (
-                    reset_1730_btn
-                    or plan_state_key not in st.session_state
-                    or st.session_state.get(plan_sig_key) != current_plan_sig
-                ):
-                    bounce_history = get_driver_bounce_back_history(
-                        target_date=target_date_obj,
-                        attendance_log_df=att_df,
-                        live_roster_df=st.session_state.get("roster_df"),
-                    )
-                    computed_df = _compute_1730_roster_plan(
-                        week_sched_df=week_sched_df,
-                        target_day_header=target_dh,
-                        day_headers=day_headers,
-                        wave_specs=wave_specs,
-                        wave_to_show=wave_to_show,
-                        confirmed_routes=soft_routes,
-                        drivers_df=drivers_df,
-                        standing_rules=standing_rules,
-                        att_penalties=att_penalties,
-                        bounce_history=bounce_history,
-                    )
-                    if not computed_df.empty:
-                        computed_df = _sync_1730_plan_rows(computed_df, wave_specs, wave_to_show)
-                        save_1730_roster_to_storage(computed_df, target_date_iso)
-                    st.session_state[plan_state_key] = computed_df
-                    st.session_state[plan_sig_key] = current_plan_sig
-                    if reset_1730_btn:
-                        st.toast(f"Recomputed & saved 17:30 roster for {target_dh}!", icon="🔄")
+                    rc1, rc2 = st.columns([1.2, 2.8])
+                    with rc1:
+                        target_dh = st.selectbox(
+                            "Target Operating Day",
+                            options=day_headers,
+                            index=default_day_idx,
+                            key=f"cut_day_{week_key}",
+                        )
+                        target_day_idx = day_headers.index(target_dh)
+                        target_date_obj = day_dates[target_day_idx]
+                        target_date_iso = target_date_obj.strftime("%Y-%m-%d")
 
-                base_plan_df = st.session_state.get(plan_state_key, pd.DataFrame())
-
-                if not base_plan_df.empty:
-                    with ctrl_c1:
-                        st.caption(
-                            f"💾 Auto-saved standalone 17:30 document: `{get_1730_roster_path(target_date_iso)}`"
-                            " (Weekly schedule grid is never overwritten)."
+                        default_rt_cnt = int(
+                            expected_routes_dict.get(target_dh, DEFAULT_EXPECTED_ROUTES)
+                        )
+                        input_1730_routes = st.number_input(
+                            "17:30 Finalized Route Count",
+                            min_value=1,
+                            max_value=120,
+                            value=max(1, default_rt_cnt),
+                            step=1,
+                            key=f"final_rt_cnt_{week_key}_{target_dh}",
+                        )
+                        num_waves_sel = st.selectbox(
+                            "Number of Waves",
+                            options=list(range(1, 9)),
+                            index=3,
+                            key=f"num_waves_{week_key}_{target_dh}",
                         )
 
-                    m1, m2, m3, m4, m5, m6 = st.columns(6)
-                    m1.metric("Scheduled Pool", len(base_plan_df))
-                    m2.metric(
-                        "Drivers / ORE",
-                        int(base_plan_df["Proposed Shift"].isin(["Driver", "ORE"]).sum()),
+                    wave_state_key = f"wave_cfg_state_{week_key}_{target_dh}"
+                    sig_key = f"wave_cfg_sig_{week_key}_{target_dh}"
+                    current_sig = (int(input_1730_routes), int(num_waves_sel))
+
+                    if (
+                        wave_state_key not in st.session_state
+                        or st.session_state.get(sig_key) != current_sig
+                    ):
+                        st.session_state[wave_state_key] = _build_default_wave_table(
+                            int(input_1730_routes), int(num_waves_sel)
+                        )
+                        st.session_state[sig_key] = current_sig
+
+                    with rc2:
+                        st.markdown("**Wave Times & Per-Wave Driver Counts (5-Min Increments / 1–15 Drivers):**")
+                        edited_wave_cfg = st.data_editor(
+                            st.session_state[wave_state_key],
+                            num_rows="fixed",
+                            column_config={
+                                "Wave": st.column_config.TextColumn("Wave", disabled=True, width="small"),
+                                "Wave Time": st.column_config.SelectboxColumn(
+                                    "Amazon Wave Time",
+                                    options=WAVE_TIME_OPTIONS,
+                                    default="10:40 AM",
+                                    required=True,
+                                    width="medium",
+                                ),
+                                "Routes": st.column_config.SelectboxColumn(
+                                    "Drivers / Routes",
+                                    options=WAVE_ROUTE_COUNT_OPTIONS,
+                                    default=10,
+                                    required=True,
+                                    width="small",
+                                ),
+                            },
+                            use_container_width=True,
+                            hide_index=True,
+                            key=f"wave_editor_{week_key}_{target_dh}_{int(input_1730_routes)}_{int(num_waves_sel)}",
+                        )
+
+                    wave_specs, wave_to_show, allocated_wave_routes = _parse_wave_config_df(edited_wave_cfg)
+                    wave_list = [ws["wave_time"] for ws in wave_specs]
+                    first_wave_time = wave_specs[0]["wave_time"]
+                    first_wave_show = wave_specs[0]["show_time"]
+
+                    soft_routes = int(input_1730_routes)
+                    sweeper_target = int(round(soft_routes * 0.10))
+
+                    if allocated_wave_routes != soft_routes:
+                        st.warning(
+                            f"⚠️ Per-wave driver sum (**{allocated_wave_routes}**) differs from 17:30 Finalized Route Count (**{soft_routes}**)."
+                            f" Adjust wave dropdowns above so they match (**{soft_routes - allocated_wave_routes:+d}**)."
+                        )
+
+                    wave_summary_str = " | ".join(
+                        [
+                            f"{ws['wave_label']} ({ws['wave_time']}, **{ws['routes']}** rts) → Show **{ws['show_time']}**"
+                            for ws in wave_specs
+                        ]
                     )
-                    m3.metric("Sweepers (+10%)", int((base_plan_df["Proposed Shift"] == "Sweeper").sum()))
-                    m4.metric("Helpers (Default)", int((base_plan_df["Proposed Shift"] == "Helper").sum()))
-                    m5.metric("ORE - Riders", int((base_plan_df["Proposed Shift"] == "ORE - Rider").sum()))
-                    m6.metric("On-Call (Manual)", int((base_plan_df["Proposed Shift"] == "On-Call").sum()))
-
-                    wave_cfg_hash = hashlib.md5(
-                        str([(w["wave_time"], w["routes"]) for w in wave_specs]).encode("utf-8")
-                    ).hexdigest()[:8]
-
-                    edited_plan = st.data_editor(
-                        base_plan_df,
-                        column_config={
-                            "Rank": st.column_config.NumberColumn("Rank", disabled=True, width="small"),
-                            "Driver Name": st.column_config.TextColumn("Driver Name", disabled=True, width="medium"),
-                            "Current Status": st.column_config.TextColumn("Was", disabled=True, width="small"),
-                            "Proposed Shift": st.column_config.SelectboxColumn(
-                                "17:30 Assignment",
-                                options=[
-                                    "Driver",
-                                    "ORE",
-                                    "ORE - Rider",
-                                    "Sweeper",
-                                    "Helper",
-                                    "On-Call",
-                                    "Off",
-                                ],
-                                width="small",
-                            ),
-                            "Wave Time": st.column_config.SelectboxColumn(
-                                "Wave Time",
-                                options=[""] + wave_list,
-                                width="small",
-                            ),
-                            "Show Time": st.column_config.TextColumn(
-                                "Show Time (-30m)",
-                                disabled=True,
-                                width="small",
-                            ),
-                            "Other Shifts": st.column_config.NumberColumn("Other Days", disabled=True, width="small"),
-                            "Base Score": st.column_config.NumberColumn("Score", disabled=True, width="small"),
-                            "30d Att Penalty": st.column_config.NumberColumn("Att Pen", disabled=True, width="small"),
-                            "Effective Score": st.column_config.NumberColumn("Net Rank", disabled=True, width="small"),
-                            "Priority Reason": st.column_config.TextColumn("Priority Basis", disabled=True, width="large"),
-                        },
-                        use_container_width=True,
-                        hide_index=True,
-                        key=f"plan_editor_{week_key}_{target_dh}_{soft_routes}_{wave_cfg_hash}",
+                    st.info(
+                        f"**17:30 Finalized Routes:** **{soft_routes}** | **Sweepers (+10%):** **{sweeper_target}**"
+                        f" (Show: **{first_wave_show}**, same as Wave 1) | **Remaining Pool:** **Helper (Default)**"
+                        f" | **On-Call:** **Manual Only**\n\n"
+                        f"**Wave Breakdown:** {wave_summary_str}"
                     )
 
-                    synced_plan = _sync_1730_plan_rows(edited_plan, wave_specs, wave_to_show)
-                    if not synced_plan.equals(base_plan_df):
-                        st.session_state[plan_state_key] = synced_plan
-                        save_1730_roster_to_storage(synced_plan, target_date_iso)
-                        st.rerun()
+                    plan_state_key = f"plan_1730_df_{target_date_iso}"
+                    plan_sig_key = f"plan_1730_sig_{target_date_iso}"
+                    wave_cfg_sig = tuple((w["wave_time"], w["routes"]) for w in wave_specs)
+                    pool_sig = tuple(
+                        (str(r.get("Driver Name", "")).strip(), str(r.get(target_dh, "")).strip())
+                        for _, r in week_sched_df.iterrows()
+                        if str(r.get(target_dh, "")).strip()
+                        in ["Driver", "ORE", "ORE - Rider", "Sweeper", "Helper", "On-Call"]
+                    )
+                    current_plan_sig = (soft_routes, wave_cfg_sig, pool_sig)
 
-                    assigned_drivers_only = synced_plan[
-                        synced_plan["Proposed Shift"].isin(["Driver", "ORE"])
-                    ]
-                    wave_imbalances = []
-                    for ws in wave_specs:
-                        w_time = ws["wave_time"]
-                        w_lbl = ws["wave_label"]
-                        target_cnt = int(ws["routes"])
-                        actual_cnt = int((assigned_drivers_only["Wave Time"] == w_time).sum())
-                        diff = actual_cnt - target_cnt
-                        if diff != 0:
-                            wave_imbalances.append(
-                                f"**{w_lbl} ({w_time})**: **{actual_cnt} / {target_cnt}** drivers ({diff:+d})"
+                    ctrl_c1, ctrl_c2 = st.columns([3, 1])
+                    with ctrl_c2:
+                        reset_1730_btn = st.button(
+                            "🔄 Recompute Order of Merit",
+                            use_container_width=True,
+                            key=f"reset_1730_{target_date_iso}",
+                        )
+
+                    if (
+                        reset_1730_btn
+                        or plan_state_key not in st.session_state
+                        or st.session_state.get(plan_sig_key) != current_plan_sig
+                    ):
+                        bounce_history = get_driver_bounce_back_history(
+                            target_date=target_date_obj,
+                            attendance_log_df=att_df,
+                            live_roster_df=st.session_state.get("roster_df"),
+                        )
+                        computed_df = _compute_1730_roster_plan(
+                            week_sched_df=week_sched_df,
+                            target_day_header=target_dh,
+                            day_headers=day_headers,
+                            wave_specs=wave_specs,
+                            wave_to_show=wave_to_show,
+                            confirmed_routes=soft_routes,
+                            drivers_df=drivers_df,
+                            constraints_lookup=constraints_lookup,
+                            att_penalties=att_penalties,
+                            bounce_history=bounce_history,
+                        )
+                        if not computed_df.empty:
+                            computed_df = _sync_1730_plan_rows(computed_df, wave_specs, wave_to_show)
+                            save_1730_roster_to_storage(computed_df, target_date_iso)
+                        st.session_state[plan_state_key] = computed_df
+                        st.session_state[plan_sig_key] = current_plan_sig
+                        if reset_1730_btn:
+                            st.toast(f"Recomputed & saved 17:30 roster for {target_dh}!", icon="🔄")
+
+                    base_plan_df = st.session_state.get(plan_state_key, pd.DataFrame())
+
+                    if not base_plan_df.empty:
+                        with ctrl_c1:
+                            st.caption(
+                                f"💾 Standalone 17:30 document: `{get_1730_roster_path(target_date_iso)}`"
+                                " (Weekly schedule grid is never overwritten)."
                             )
 
-                    if wave_imbalances:
-                        st.warning(
-                            "⚠️ **Wave Capacity Alert — Over/Under Configured Route Count:** "
-                            + " | ".join(wave_imbalances)
+                        m1, m2, m3, m4, m5, m6 = st.columns(6)
+                        m1.metric("Scheduled Pool", len(base_plan_df))
+                        m2.metric(
+                            "Drivers / ORE",
+                            int(base_plan_df["Proposed Shift"].isin(["Driver", "ORE"]).sum()),
+                        )
+                        m3.metric("Sweepers (+10%)", int((base_plan_df["Proposed Shift"] == "Sweeper").sum()))
+                        m4.metric("Helpers (Default)", int((base_plan_df["Proposed Shift"] == "Helper").sum()))
+                        m5.metric("ORE - Riders", int((base_plan_df["Proposed Shift"] == "ORE - Rider").sum()))
+                        m6.metric("On-Call (Manual)", int((base_plan_df["Proposed Shift"] == "On-Call").sum()))
+
+                        wave_cfg_hash = hashlib.md5(
+                            str([(w["wave_time"], w["routes"]) for w in wave_specs]).encode("utf-8")
+                        ).hexdigest()[:8]
+
+                        edited_plan = st.data_editor(
+                            base_plan_df,
+                            column_config={
+                                "Rank": st.column_config.NumberColumn("Rank", disabled=True, width="small"),
+                                "Driver Name": st.column_config.TextColumn("Driver Name", disabled=True, width="medium"),
+                                "Current Status": st.column_config.TextColumn("Was", disabled=True, width="small"),
+                                "Proposed Shift": st.column_config.SelectboxColumn(
+                                    "17:30 Assignment",
+                                    options=[
+                                        "Driver",
+                                        "ORE",
+                                        "ORE - Rider",
+                                        "Sweeper",
+                                        "Helper",
+                                        "On-Call",
+                                        "Off",
+                                    ],
+                                    width="small",
+                                ),
+                                "Wave Time": st.column_config.SelectboxColumn(
+                                    "Wave Time",
+                                    options=[""] + wave_list,
+                                    width="small",
+                                ),
+                                "Show Time": st.column_config.TextColumn(
+                                    "Show Time (-30m)",
+                                    disabled=True,
+                                    width="small",
+                                ),
+                                "Other Shifts": st.column_config.NumberColumn("Other Days", disabled=True, width="small"),
+                                "Base Score": st.column_config.NumberColumn("Score", disabled=True, width="small"),
+                                "30d Att Penalty": st.column_config.NumberColumn("Att Pen", disabled=True, width="small"),
+                                "Effective Score": st.column_config.NumberColumn("Net Rank", disabled=True, width="small"),
+                                "Priority Reason": st.column_config.TextColumn("Priority Basis", disabled=True, width="large"),
+                            },
+                            use_container_width=True,
+                            hide_index=True,
+                            key=f"plan_editor_{week_key}_{target_dh}_{soft_routes}_{wave_cfg_hash}",
                         )
 
-                    wh_c1, wh_c2 = st.columns([3.5, 1])
-                    with wh_c1:
-                        wh_1730_input = st.text_input(
-                            "17:30 Roster Discord Webhook URL",
-                            value=st.session_state.get("discord_1730_webhook_saved", ""),
-                            placeholder="https://discord.com/api/webhooks/...",
-                            type="password",
-                            key="wh_1730_url_input",
-                        )
-                    with wh_c2:
-                        st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-                        if st.button(
-                            "💾 Save Webhook",
-                            use_container_width=True,
-                            key=f"save_wh_1730_{week_key}",
-                        ):
-                            clean_wh = str(wh_1730_input).strip()
-                            st.session_state["discord_1730_webhook_saved"] = clean_wh
-                            weekly_targets[WEBHOOK_STORAGE_KEY] = clean_wh
-                            if save_weekly_targets_storage(weekly_targets):
-                                st.toast("17:30 Discord webhook saved!", icon="💾")
-                            else:
-                                st.error("Failed to save webhook URL.")
+                        synced_plan = _sync_1730_plan_rows(edited_plan, wave_specs, wave_to_show)
+                        if not synced_plan.equals(base_plan_df):
+                            st.session_state[plan_state_key] = synced_plan
+                            save_1730_roster_to_storage(synced_plan, target_date_iso)
+                            st.rerun()
 
-                    b_save_doc, b_discord = st.columns(2)
-                    with b_save_doc:
-                        if st.button(
-                            f"💾 Save Standalone 17:30 Roster ({target_date_iso})",
-                            type="primary",
-                            use_container_width=True,
-                            key=f"save_1730_doc_{week_key}",
-                        ):
-                            if save_1730_roster_to_storage(synced_plan, target_date_iso):
-                                log_dispatch_action(
-                                    f"Saved standalone 17:30 roster for {target_dh} ({target_date_iso}):"
-                                    f" {soft_routes} routes across {len(wave_specs)} waves, {sweeper_target} sweepers.",
-                                    username=st.session_state.get("user_name"),
+                        assigned_drivers_only = synced_plan[
+                            synced_plan["Proposed Shift"].isin(["Driver", "ORE"])
+                        ]
+                        wave_imbalances = []
+                        for ws in wave_specs:
+                            w_time = ws["wave_time"]
+                            w_lbl = ws["wave_label"]
+                            target_cnt = int(ws["routes"])
+                            actual_cnt = int((assigned_drivers_only["Wave Time"] == w_time).sum())
+                            diff = actual_cnt - target_cnt
+                            if diff != 0:
+                                wave_imbalances.append(
+                                    f"**{w_lbl} ({w_time})**: **{actual_cnt} / {target_cnt}** drivers ({diff:+d})"
                                 )
-                                st.toast(
-                                    f"Saved standalone 17:30 roster to {get_1730_roster_path(target_date_iso)}!",
-                                    icon="💾",
-                                )
-                            else:
-                                st.error("Failed to save standalone 17:30 roster.")
 
-                    discord_1730_msg = _build_1730_discord_notice(
-                        synced_plan, target_dh, wave_specs, wave_to_show
-                    )
-                    msg_hash = hashlib.md5(discord_1730_msg.encode("utf-8")).hexdigest()[:10]
+                        if wave_imbalances:
+                            st.warning(
+                                "⚠️ **Wave Capacity Alert — Over/Under Configured Route Count:** "
+                                + " | ".join(wave_imbalances)
+                            )
 
-                    with b_discord:
-                        if st.button(
-                            "🚀 Post 17:30 Roster & Show Times to Discord",
-                            use_container_width=True,
-                            key=f"post_1730_discord_{week_key}",
-                        ):
-                            active_wh = str(
-                                wh_1730_input
-                                or st.session_state.get("discord_1730_webhook_saved", "")
-                            ).strip()
-                            if not active_wh:
-                                st.error("Paste a Discord Webhook URL above before posting.")
-                            else:
-                                if active_wh != st.session_state.get("discord_1730_webhook_saved", ""):
-                                    st.session_state["discord_1730_webhook_saved"] = active_wh
-                                    weekly_targets[WEBHOOK_STORAGE_KEY] = active_wh
-                                    save_weekly_targets_storage(weekly_targets)
+                        wh_c1, wh_c2 = st.columns([3.5, 1])
+                        with wh_c1:
+                            wh_1730_input = st.text_input(
+                                "17:30 Roster Discord Webhook URL",
+                                value=st.session_state.get("discord_1730_webhook_saved", ""),
+                                placeholder="https://discord.com/api/webhooks/...",
+                                type="password",
+                                key="wh_1730_url_input",
+                            )
+                        with wh_c2:
+                            st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+                            if st.button(
+                                "💾 Save Webhook",
+                                use_container_width=True,
+                                key=f"save_wh_1730_{week_key}",
+                            ):
+                                clean_wh = str(wh_1730_input).strip()
+                                st.session_state["discord_1730_webhook_saved"] = clean_wh
+                                weekly_targets[WEBHOOK_STORAGE_KEY] = clean_wh
+                                if save_weekly_targets_storage(weekly_targets):
+                                    _invalidate_scheduler_caches()
+                                    st.toast("17:30 Discord webhook saved!", icon="💾")
+                                else:
+                                    st.error("Failed to save webhook URL.")
 
-                                save_1730_roster_to_storage(synced_plan, target_date_iso)
-                                final_msg_to_post = st.session_state.get(
-                                    f"txt_1730_{week_key}_{msg_hash}", discord_1730_msg
-                                )
-                                if len(final_msg_to_post) > DISCORD_MAX_CHARS:
-                                    st.error(
-                                        f"Message is {len(final_msg_to_post)} characters (Discord limit is {DISCORD_MAX_CHARS})."
+                        b_save_doc, b_discord = st.columns(2)
+                        with b_save_doc:
+                            if st.button(
+                                f"💾 Save Standalone 17:30 Roster ({target_date_iso})",
+                                type="primary",
+                                use_container_width=True,
+                                key=f"save_1730_doc_{week_key}",
+                            ):
+                                if save_1730_roster_to_storage(synced_plan, target_date_iso):
+                                    log_dispatch_action(
+                                        f"Saved standalone 17:30 roster for {target_dh} ({target_date_iso}):"
+                                        f" {soft_routes} routes across {len(wave_specs)} waves, {sweeper_target} sweepers.",
+                                        username=st.session_state.get("user_name"),
+                                    )
+                                    st.toast(
+                                        f"Saved standalone 17:30 roster to {get_1730_roster_path(target_date_iso)}!",
+                                        icon="💾",
                                     )
                                 else:
-                                    ok, msg = send_discord_webhook(active_wh, final_msg_to_post)
-                                    if ok:
-                                        st.toast("Posted 17:30 roster & show times to Discord!", icon="📣")
-                                    else:
-                                        st.error(msg)
+                                    st.error("Failed to save standalone 17:30 roster.")
 
-                    with st.expander("📋 Preview / Copy 17:30 Discord Roster Text", expanded=False):
-                        st.caption(f"Character Count: **{len(discord_1730_msg)} / {DISCORD_MAX_CHARS}**")
-                        st.text_area(
-                            "17:30 Roster Message",
-                            value=discord_1730_msg,
-                            height=260,
-                            key=f"txt_1730_{week_key}_{msg_hash}",
+                        discord_1730_msg = _build_1730_discord_notice(
+                            synced_plan, target_dh, wave_specs, wave_to_show
                         )
-                else:
-                    st.warning(
-                        f"No drivers are currently scheduled as Driver, ORE, ORE - Rider, Sweeper, Helper, or On-Call on {target_dh}."
-                    )
+                        msg_hash = hashlib.md5(discord_1730_msg.encode("utf-8")).hexdigest()[:10]
+
+                        with b_discord:
+                            if st.button(
+                                "🚀 Post 17:30 Roster & Show Times to Discord",
+                                use_container_width=True,
+                                key=f"post_1730_discord_{week_key}",
+                            ):
+                                active_wh = str(
+                                    wh_1730_input
+                                    or st.session_state.get("discord_1730_webhook_saved", "")
+                                ).strip()
+                                if not active_wh:
+                                    st.error("Paste a Discord Webhook URL above before posting.")
+                                else:
+                                    if active_wh != st.session_state.get("discord_1730_webhook_saved", ""):
+                                        st.session_state["discord_1730_webhook_saved"] = active_wh
+                                        weekly_targets[WEBHOOK_STORAGE_KEY] = active_wh
+                                        save_weekly_targets_storage(weekly_targets)
+                                        _invalidate_scheduler_caches()
+
+                                    save_1730_roster_to_storage(synced_plan, target_date_iso)
+                                    final_msg_to_post = st.session_state.get(
+                                        f"txt_1730_{week_key}_{msg_hash}", discord_1730_msg
+                                    )
+                                    if len(final_msg_to_post) > DISCORD_MAX_CHARS:
+                                        st.error(
+                                            f"Message is {len(final_msg_to_post)} characters (Discord limit is {DISCORD_MAX_CHARS})."
+                                        )
+                                    else:
+                                        ok, msg = send_discord_webhook(active_wh, final_msg_to_post)
+                                        if ok:
+                                            st.toast("Posted 17:30 roster & show times to Discord!", icon="📣")
+                                        else:
+                                            st.error(msg)
+
+                        with st.expander("📋 Preview / Copy 17:30 Discord Roster Text", expanded=False):
+                            st.caption(f"Character Count: **{len(discord_1730_msg)} / {DISCORD_MAX_CHARS}**")
+                            st.text_area(
+                                "17:30 Roster Message",
+                                value=discord_1730_msg,
+                                height=260,
+                                key=f"txt_1730_{week_key}_{msg_hash}",
+                            )
+                    else:
+                        st.warning(
+                            f"No drivers are currently scheduled as Driver, ORE, ORE - Rider, Sweeper, Helper, or On-Call on {target_dh}."
+                        )
 
         # KPI Summary Bar
         total_shifts = (
@@ -1274,9 +1353,9 @@ def render_scheduler_tab():
         total_req_wk = sum(expected_routes_dict.values())
         ot_drivers = 0
         if not week_sched_df.empty:
-            for _, r in week_sched_df.iterrows():
-                if sum(str(r.get(dh, "")).strip() in WORK_CODES for dh in day_headers) > 4:
-                    ot_drivers += 1
+            ot_drivers = int(
+                (week_sched_df[day_headers].isin(WORK_CODES).sum(axis=1) > 4).sum()
+            )
 
         sk1, sk2, sk3, sk4, sk5 = st.columns(5)
         sk1.metric("Rostered Team Size", len(week_sched_df))
@@ -1346,7 +1425,7 @@ def render_scheduler_tab():
             if st.button("⚡ Auto-Fill Schedule", use_container_width=True):
                 prev_date = st.session_state["sched_anchor_date"] - datetime.timedelta(days=7)
                 p_yr, p_wk, _, _, _ = _get_amazon_week_details(prev_date)
-                prev_df = load_local_schedule(year=p_yr, week_num=p_wk)
+                prev_df = _cached_load_week_schedule(p_yr, p_wk)
 
                 auto_df = auto_generate_pattern_weekly_schedule(
                     schedule_df=week_sched_df,
@@ -1358,7 +1437,8 @@ def render_scheduler_tab():
                     attendance_log_df=att_df,
                 )
                 if save_weekly_schedule_to_storage(auto_df, year=yr, week_num=wk_num):
-                    st.toast("Auto-generated weekly schedule (+20% Driver buffer)!", icon="⚡")
+                    _invalidate_scheduler_caches()
+                    st.toast("Auto-generated weekly schedule (+20% Driver buffer, prior-week continuity)!", icon="⚡")
                     st.rerun()
                 else:
                     st.error("Failed to save auto-generated weekly schedule.")
@@ -1368,6 +1448,7 @@ def render_scheduler_tab():
                 for dh in day_headers:
                     cleared[dh] = cleared[dh].apply(lambda v: v if v == "Rqst Off" else "")
                 if save_weekly_schedule_to_storage(cleared, year=yr, week_num=wk_num):
+                    _invalidate_scheduler_caches()
                     st.toast("Cleared non-PTO shifts.", icon="🧹")
                     st.rerun()
                 else:
@@ -1380,12 +1461,9 @@ def render_scheduler_tab():
 
         if not week_sched_df.empty:
             week_sched_df["Rule Basis"] = week_sched_df["Driver Name"].apply(
-                lambda n: _format_rule_basis_summary(standing_rules, n)
+                lambda n: _format_rule_basis_from_constraints(constraints_lookup.get(str(n).strip().lower()))
             )
-            week_sched_df["Total Shifts"] = week_sched_df.apply(
-                lambda r: sum(str(r.get(dh, "")).strip() in WORK_CODES for dh in day_headers),
-                axis=1,
-            )
+            week_sched_df["Total Shifts"] = week_sched_df[day_headers].isin(WORK_CODES).sum(axis=1)
             week_sched_df["OT Alert"] = week_sched_df["Total Shifts"].apply(
                 lambda cnt: "⚠️ OT (>40h)" if cnt > 4 else ""
             )
@@ -1410,60 +1488,70 @@ def render_scheduler_tab():
                 key=f"sched_editor_{week_key}",
             )
 
-            # Check for any shift scheduled on a driver's Standing 'Cannot Work' blackout day
-            blackout_conflicts = []
+            # Informational notice for any manual override scheduled on a driver's Standing 'Cannot Work' day
+            blackout_overrides = []
             for _, r_chk in edited_sched.iterrows():
                 d_nm = str(r_chk.get("Driver Name", "")).strip()
-                c_info = get_driver_rule_constraints(standing_rules, d_nm)
-                blk_days = c_info["blocked_days"]
-                if not blk_days:
+                c_info = constraints_lookup.get(d_nm.lower())
+                if not c_info or not c_info["blocked_days"]:
                     continue
+                blk_days = c_info["blocked_days"]
                 for dh in day_headers:
                     d_pref = dh.split()[0]
                     val_chk = str(r_chk.get(dh, "")).strip()
-                    if d_pref in blk_days and val_chk in WORK_CODES:
-                        blackout_conflicts.append(f"**{d_nm}** on **{dh}** ({val_chk})")
+                    if d_pref in blk_days and val_chk in WORK_CODES + ["On-Call"]:
+                        blackout_overrides.append(f"**{d_nm}** on **{dh}** ({val_chk})")
 
-            if blackout_conflicts:
-                st.warning(
-                    "⚠️ **Standing Day-Off Conflict Detected:** "
-                    + ", ".join(blackout_conflicts)
-                    + " — these days are marked as **Cannot Work (🚫 Off)** in Standing Rules."
+            if blackout_overrides:
+                st.info(
+                    "✋ **Manual Override on Standing Day Off Active:** "
+                    + ", ".join(blackout_overrides)
+                    + " — included in daily coverage and the 17:30 Roster."
                 )
 
-            with st.expander("🎨 Color-Coded Schedule Matrix (Standing Rules vs. Auto-Assigned & ORE)", expanded=True):
-                _render_color_coded_schedule_matrix(edited_sched, day_headers, standing_rules)
+            with st.expander("🎨 Color-Coded Schedule Matrix (Standing Rules vs. Auto-Assigned & ORE)", expanded=False):
+                _render_color_coded_schedule_matrix(edited_sched, day_headers, constraints_lookup)
 
+            # On-demand cached PDF generation (avoids running ReportLab on every grid cell edit)
             pdf_filename = (
                 f"Week {wk_num:02d} Schedule "
                 f"{day_dates[0].strftime('%d')}-{day_dates[6].strftime('%d %b').upper()}.pdf"
             )
-            try:
-                pdf_bytes = generate_schedule_pdf(
-                    schedule_df=edited_sched,
-                    day_dates=day_dates,
-                    day_headers=day_headers,
-                    week_num=wk_num,
-                    revision_label=f"Week {wk_num:02d} ({yr})",
-                )
-                pdf_btn_placeholder.download_button(
-                    label="📄 Export to PDF",
-                    data=pdf_bytes,
-                    file_name=pdf_filename,
-                    mime="application/pdf",
-                    use_container_width=True,
-                )
-            except ImportError as e:
-                pdf_btn_placeholder.button(
-                    "📄 Export to PDF",
-                    disabled=True,
-                    help=str(e),
-                    use_container_width=True,
-                )
+            pdf_ready_key = f"pdf_ready_{week_key}"
+            with pdf_btn_placeholder:
+                if st.session_state.get(pdf_ready_key):
+                    try:
+                        sched_json = edited_sched[["Driver Name"] + day_headers].to_json(orient="split")
+                        pdf_bytes = _cached_generate_schedule_pdf(
+                            sched_json=sched_json,
+                            day_dates_tuple=tuple(day_dates),
+                            day_headers_tuple=tuple(day_headers),
+                            week_num=wk_num,
+                            revision_label=f"Week {wk_num:02d} ({yr})",
+                        )
+                        st.download_button(
+                            label="📥 Download PDF",
+                            data=pdf_bytes,
+                            file_name=pdf_filename,
+                            mime="application/pdf",
+                            use_container_width=True,
+                        )
+                    except ImportError as e:
+                        st.button(
+                            "📄 Export to PDF",
+                            disabled=True,
+                            help=str(e),
+                            use_container_width=True,
+                        )
+                else:
+                    if st.button("📄 Prepare PDF", use_container_width=True, key=f"prep_pdf_{week_key}"):
+                        st.session_state[pdf_ready_key] = True
+                        st.rerun()
 
             if save_sched_btn:
                 save_cols = ["Driver Name"] + day_headers
                 if save_weekly_schedule_to_storage(edited_sched[save_cols], year=yr, week_num=wk_num):
+                    _invalidate_scheduler_caches()
                     log_dispatch_action(
                         f"Saved weekly schedule for {week_key}.",
                         username=st.session_state.get("user_name"),
@@ -1474,19 +1562,20 @@ def render_scheduler_tab():
                     st.error("Failed to save weekly schedule.")
 
             with st.expander("📣 Discord Schedule Announcement Generator", expanded=False):
-                discord_txt = generate_discord_schedule(edited_sched, week_str=range_str)
-                edited_discord = st.text_area("Discord Message Preview", value=discord_txt, height=260)
-                wh_url = st.text_input(
-                    "Discord Webhook URL",
-                    value=st.session_state.get("discord_1730_webhook_saved", DISCORD_WEBHOOK_URL),
-                    type="password",
-                )
-                if st.button("🚀 Publish Schedule to Discord", type="primary"):
-                    ok, msg = send_discord_webhook(wh_url, edited_discord)
-                    if ok:
-                        st.toast(msg, icon="📅")
-                    else:
-                        st.error(msg)
+                if st.toggle("Generate Discord Schedule Text", value=False, key=f"gen_disc_{week_key}"):
+                    discord_txt = generate_discord_schedule(edited_sched, week_str=range_str)
+                    edited_discord = st.text_area("Discord Message Preview", value=discord_txt, height=260)
+                    wh_url = st.text_input(
+                        "Discord Webhook URL",
+                        value=st.session_state.get("discord_1730_webhook_saved", DISCORD_WEBHOOK_URL),
+                        type="password",
+                    )
+                    if st.button("🚀 Publish Schedule to Discord", type="primary"):
+                        ok, msg = send_discord_webhook(wh_url, edited_discord)
+                        if ok:
+                            st.toast(msg, icon="📅")
+                        else:
+                            st.error(msg)
 
     # ---------------------------------------------------------
     # 2. LONG-RANGE PTO & STANDING SCHEDULES
@@ -1535,6 +1624,7 @@ def render_scheduler_tab():
                         )
                         updated_pto = pd.concat([pto_df, new_pto], ignore_index=True)
                         if save_long_range_pto_storage(updated_pto):
+                            _invalidate_scheduler_caches()
                             st.toast("Time-off request saved!", icon="🏖️")
                             st.rerun()
                         else:
@@ -1549,6 +1639,7 @@ def render_scheduler_tab():
             )
             if st.button("💾 Save PTO Table Edits", use_container_width=True):
                 if save_long_range_pto_storage(edited_pto):
+                    _invalidate_scheduler_caches()
                     st.toast("PTO log updated!", icon="💾")
                     st.rerun()
                 else:
@@ -1683,6 +1774,7 @@ def render_scheduler_tab():
                         "rules": existing_rules,
                     }
                     if save_standing_schedules_storage(standing_rules):
+                        _invalidate_scheduler_caches()
                         log_dispatch_action(
                             f"Added standing rule for {clean_member}: {rule_shift} ({rule_mode}).",
                             username=st.session_state.get("user_name"),
@@ -1760,6 +1852,7 @@ def render_scheduler_tab():
                                 else:
                                     standing_rules.pop(t_dn, None)
                                 if save_standing_schedules_storage(standing_rules):
+                                    _invalidate_scheduler_caches()
                                     st.toast("Standing rule removed.", icon="🗑️")
                                     st.rerun()
                                 else:
