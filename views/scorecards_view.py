@@ -14,7 +14,9 @@ from modules.scorecards import (
     append_to_master_scorecards_ledger,
     calculate_unified_scorecard,
     get_all_time_leaderboard,
+    get_available_scorecard_months,
     get_driver_historical_trend,
+    get_monthly_leaderboard,
 )
 
 INCIDENT_SEVERITIES = [
@@ -96,6 +98,39 @@ def _get_fleet_van_options():
     return vans
 
 
+def _build_dotm_discord_message(month_label: str, winner_row: pd.Series, runners_up_df: pd.DataFrame) -> str:
+    winner_name = str(winner_row["Driver Name"]).strip()
+    winner_dqi = f"{float(winner_row['Monthly Avg DQI']):.2f}"
+    winner_pkgs = f"{int(winner_row['Monthly Packages']):,}"
+    winner_fico = float(winner_row.get("Avg FICO", 0))
+    fico_part = f" | FICO: **{winner_fico:.0f}**" if winner_fico > 0 else ""
+
+    lines = [
+        "@everyone",
+        f"🏅 **DRIVER OF THE MONTH — {month_label.upper()}** 🏅",
+        "",
+        f"Congratulations to **{winner_name}** for leading the JNA Logistics team in **{month_label}**!",
+        f"• **Monthly Composite DQI:** **{winner_dqi}**",
+        f"• **Packages Delivered:** **{winner_pkgs}**{fico_part}",
+    ]
+
+    rescues_perf = int(winner_row.get("Rescues Performed", 0))
+    if rescues_perf > 0:
+        lines.append(f"• **Team Assists / Rescues Performed:** **{rescues_perf}**")
+
+    if not runners_up_df.empty:
+        lines.append("")
+        lines.append("⭐ **MONTHLY HONOR ROLL (TOP PERFORMERS):**")
+        for idx, r in runners_up_df.iterrows():
+            lines.append(
+                f"• **#{idx + 2} {str(r['Driver Name']).strip()}** — DQI: **{float(r['Monthly Avg DQI']):.2f}** ({int(r['Monthly Packages']):,} pkgs)"
+            )
+
+    lines.append("")
+    lines.append("Thank you for setting the standard for safety, quality, and reliability at DDK6! 🚐💨")
+    return "\n".join(lines)
+
+
 def render_scorecards_tab():
     st.subheader("📊 Driver Scorecards, Rankings & Incident Management")
 
@@ -104,6 +139,7 @@ def render_scorecards_tab():
         options=[
             "📥 Weekly Upload & Calc",
             "🏆 Weekly Leaderboard",
+            "🏅 Monthly Standings",
             "🥇 All-Time Career Rankings",
             "📈 Driver Trend Analytics",
             "⚠️ Incident & Behavior Log",
@@ -225,7 +261,121 @@ def render_scorecards_tab():
         st.dataframe(week_df, use_container_width=True, hide_index=True)
 
     # ---------------------------------------------------------
-    # 3. ALL-TIME CAREER RANKINGS
+    # 3. MONTHLY STANDINGS & DRIVER OF THE MONTH
+    # ---------------------------------------------------------
+    elif sub_nav == "🏅 Monthly Standings":
+        available_months = get_available_scorecard_months(master_sc_df)
+        if not available_months:
+            st.info("No historical scorecards uploaded yet.")
+            return
+
+        month_labels = [lbl for _, lbl in available_months]
+        label_to_key = {lbl: key for key, lbl in available_months}
+
+        f1, f2, f3 = st.columns([1.4, 1.4, 1])
+        with f1:
+            sel_month_lbl = st.selectbox(
+                "Select Month",
+                options=month_labels,
+                key="monthly_lb_month_sel",
+            )
+            sel_month_key = label_to_key[sel_month_lbl]
+        with f2:
+            min_month_pkgs = st.number_input(
+                "Min Monthly Packages to Qualify",
+                min_value=0,
+                max_value=15000,
+                value=600,
+                step=100,
+                key="monthly_min_pkgs",
+            )
+        with f3:
+            st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+            month_active_only = st.checkbox(
+                "Active Drivers Only",
+                value=True,
+                key="monthly_active_only",
+            )
+
+        monthly_df, included_weeks = get_monthly_leaderboard(
+            master_scorecards_df=master_sc_df,
+            month_key=sel_month_key,
+            min_monthly_deliveries=min_month_pkgs,
+            active_drivers_only=month_active_only,
+            drivers_df=st.session_state.get("drivers_df"),
+        )
+
+        st.caption(
+            f"Aggregating **{len(included_weeks)}** Amazon scorecard week(s) mapped to **{sel_month_lbl}**: "
+            f"`{', '.join(included_weeks)}`"
+        )
+
+        if monthly_df.empty:
+            st.warning(f"No driver records found for {sel_month_lbl}.")
+            return
+
+        qualified_eligible = monthly_df[
+            (~monthly_df["Monthly Rank"].astype(str).str.startswith("Unranked"))
+            & (monthly_df["DOTM Eligibility"] == "✅ Eligible")
+        ].reset_index(drop=True)
+
+        if not qualified_eligible.empty:
+            winner = qualified_eligible.iloc[0]
+            st.success(
+                f"🏅 **{sel_month_lbl} Driver of the Month Leader:** **{winner['Driver Name']}** "
+                f"— Volume-Weighted DQI: **{winner['Monthly Avg DQI']:.2f}** | "
+                f"Packages Delivered: **{int(winner['Monthly Packages']):,}** | "
+                f"Weeks Tracked: **{int(winner['Weeks in Month'])}**"
+            )
+        else:
+            st.warning(
+                "No driver currently meets both the minimum package threshold and clean eligibility criteria for this month."
+            )
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Drivers Evaluated", len(monthly_df))
+        m2.metric("Eligible Contenders", len(qualified_eligible))
+        m3.metric("Team Avg Monthly DQI", f"{monthly_df['Monthly Avg DQI'].mean():.2f}")
+        m4.metric("Total Monthly Packages", f"{int(monthly_df['Monthly Packages'].sum()):,}")
+
+        st.dataframe(monthly_df, use_container_width=True, hide_index=True)
+
+        if not qualified_eligible.empty:
+            with st.expander(f"📣 Announce {sel_month_lbl} Driver of the Month on Discord", expanded=False):
+                runners_up = qualified_eligible.iloc[1:4].reset_index(drop=True)
+                dotm_msg = _build_dotm_discord_message(
+                    sel_month_lbl, qualified_eligible.iloc[0], runners_up
+                )
+                edited_dotm_msg = st.text_area(
+                    "Driver of the Month Discord Message",
+                    value=dotm_msg,
+                    height=240,
+                    key=f"dotm_discord_txt_{sel_month_key}",
+                )
+                default_wh = st.session_state.get("discord_1730_webhook_saved") or DISCORD_WEBHOOK_URL
+                dotm_wh = st.text_input(
+                    "Discord Webhook URL",
+                    value=default_wh,
+                    type="password",
+                    key=f"dotm_wh_{sel_month_key}",
+                )
+                if st.button(
+                    f"🚀 Publish {sel_month_lbl} Driver of the Month to Discord",
+                    type="primary",
+                    key=f"pub_dotm_{sel_month_key}",
+                ):
+                    ok, status_msg = send_discord_webhook(dotm_wh, edited_dotm_msg)
+                    if ok:
+                        log_dispatch_action(
+                            f"Published {sel_month_lbl} Driver of the Month ({qualified_eligible.iloc[0]['Driver Name']}) to Discord.",
+                            username=st.session_state.get("user_name"),
+                        )
+                        st.toast(status_msg, icon="🏅")
+                    else:
+                        st.error(status_msg)
+
+    # ---------------------------------------------------------
+    # 4. ALL-TIME CAREER RANKINGS
     # ---------------------------------------------------------
     elif sub_nav == "🥇 All-Time Career Rankings":
         if master_sc_df is None or master_sc_df.empty:
@@ -253,7 +403,7 @@ def render_scorecards_tab():
         st.dataframe(leaderboard_df, use_container_width=True, hide_index=True)
 
     # ---------------------------------------------------------
-    # 4. DRIVER TREND ANALYTICS
+    # 5. DRIVER TREND ANALYTICS
     # ---------------------------------------------------------
     elif sub_nav == "📈 Driver Trend Analytics":
         if master_sc_df is None or master_sc_df.empty or "Driver Name" not in master_sc_df.columns:
@@ -291,7 +441,7 @@ def render_scorecards_tab():
             st.dataframe(driver_incs, use_container_width=True, hide_index=True)
 
     # ---------------------------------------------------------
-    # 5. INCIDENT & BEHAVIOR LOG
+    # 6. INCIDENT & BEHAVIOR LOG
     # ---------------------------------------------------------
     elif sub_nav == "⚠️ Incident & Behavior Log":
         incidents_df = load_local_incidents_log()
@@ -456,7 +606,7 @@ def render_scorecards_tab():
                     st.rerun()
 
     # ---------------------------------------------------------
-    # 6. DISCORD RECOGNITION ANNOUNCEMENT
+    # 7. DISCORD RECOGNITION ANNOUNCEMENT
     # ---------------------------------------------------------
     elif sub_nav == "📣 Discord Recognition":
         if master_sc_df is None or master_sc_df.empty or "Week" not in master_sc_df.columns:
