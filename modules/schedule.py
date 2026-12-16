@@ -173,7 +173,7 @@ def apply_standing_schedules_to_df(
 ):
     """
     Applies Fixed Days standing rules and 'Cannot Work' blackout days ('🚫 Off') to `schedule_df`.
-    Never overwrites 'Rqst Off' (Long-Range PTO takes precedence).
+    Never overwrites 'Rqst Off' (Long-Range PTO takes precedence) or manual overrides unless overwrite_existing=True.
     """
     if (
         schedule_df is None
@@ -216,7 +216,7 @@ def apply_standing_schedules_to_df(
             if overwrite_existing or curr_val in ["", "None", "nan", "NaN"]:
                 df.at[idx, dh] = fixed_shift
 
-        # 2. Enforce 'Cannot Work' blackout days as '🚫 Off' (unless already 'Rqst Off')
+        # 2. Enforce 'Cannot Work' blackout days as '🚫 Off' (unless already 'Rqst Off' or manually overridden)
         for d_prefix in blocked_days:
             dh = day_prefix_to_header.get(d_prefix)
             if not dh or dh not in df.columns:
@@ -730,6 +730,34 @@ def _get_trailing_work_streak(driver_name_lower, prev_week_df, work_shifts):
     return streak
 
 
+def _get_prior_week_worked_days(driver_name_lower, prev_week_df, work_shifts):
+    """Returns a set of day prefixes ('Sun'..'Sat') the driver worked in the previous week."""
+    if (
+        prev_week_df is None
+        or prev_week_df.empty
+        or "Driver Name" not in prev_week_df.columns
+    ):
+        return set()
+
+    match = prev_week_df[
+        prev_week_df["Driver Name"].astype(str).str.strip().str.lower()
+        == driver_name_lower
+    ]
+    if match.empty:
+        return set()
+
+    row = match.iloc[0]
+    worked_prefixes = set()
+    for d in DAY_ORDER:
+        col = _find_day_column(prev_week_df.columns, d)
+        if not col:
+            continue
+        val = str(row.get(col, "")).strip()
+        if val in work_shifts:
+            worked_prefixes.add(d)
+    return worked_prefixes
+
+
 def _would_exceed_consecutive_limit(
     row,
     day_headers,
@@ -791,37 +819,52 @@ def _compute_attendance_penalty_map(attendance_log_df=None):
     return penalties
 
 
-def _ordered_candidate_day_indices(df, day_headers, buffered_targets, work_shifts, driver_pref, allow_overflow):
-    """Returns day indices ordered by driver shift preference and remaining daily capacity."""
+def _ordered_candidate_day_indices(
+    df,
+    day_headers,
+    buffered_targets,
+    work_shifts,
+    driver_pref,
+    allow_overflow,
+    prior_worked_prefixes=None,
+):
+    """
+    Returns day indices ordered by:
+      1. Prior-week schedule continuity (days worked last week evaluated first for predictability)
+      2. Driver shift preference ('Front' Sun-Wed vs 'Back' Wed-Sat vs 'Any')
+      3. Remaining daily route buffer capacity
+    """
+    prior_worked_prefixes = prior_worked_prefixes or set()
+
+    def _day_sort_key(i):
+        dh = day_headers[i]
+        d_prefix = dh.split()[0]
+        is_prior_day = 1 if d_prefix in prior_worked_prefixes else 0
+        rem_cap = buffered_targets[dh] - len(df[df[dh].isin(work_shifts)])
+        if "Front" in driver_pref:
+            is_pref_half = 1 if i in FRONT_HALF_INDICES else 0
+        elif "Back" in driver_pref:
+            is_pref_half = 1 if i in BACK_HALF_INDICES else 0
+        else:
+            is_pref_half = 1
+        return (is_prior_day, is_pref_half, rem_cap)
+
     if "Front" in driver_pref:
-        fallback_days = sorted(
-            [i for i in range(len(day_headers)) if i not in FRONT_HALF_INDICES],
-            key=lambda i: (
-                buffered_targets[day_headers[i]]
-                - len(df[df[day_headers[i]].isin(work_shifts)])
-            ),
-            reverse=True,
+        base_indices = list(FRONT_HALF_INDICES) + (
+            [i for i in range(len(day_headers)) if i not in FRONT_HALF_INDICES]
+            if allow_overflow
+            else []
         )
-        return list(FRONT_HALF_INDICES) + (fallback_days if allow_overflow else [])
     elif "Back" in driver_pref:
-        fallback_days = sorted(
-            [i for i in range(len(day_headers)) if i not in BACK_HALF_INDICES],
-            key=lambda i: (
-                buffered_targets[day_headers[i]]
-                - len(df[df[day_headers[i]].isin(work_shifts)])
-            ),
-            reverse=True,
+        base_indices = list(BACK_HALF_INDICES) + (
+            [i for i in range(len(day_headers)) if i not in BACK_HALF_INDICES]
+            if allow_overflow
+            else []
         )
-        return list(BACK_HALF_INDICES) + (fallback_days if allow_overflow else [])
     else:
-        return sorted(
-            range(len(day_headers)),
-            key=lambda i: (
-                buffered_targets[day_headers[i]]
-                - len(df[df[day_headers[i]].isin(work_shifts)])
-            ),
-            reverse=True,
-        )
+        base_indices = list(range(len(day_headers)))
+
+    return sorted(base_indices, key=_day_sort_key, reverse=True)
 
 
 def auto_generate_pattern_weekly_schedule(
@@ -838,14 +881,15 @@ def auto_generate_pattern_weekly_schedule(
     attendance_log_df=None,
 ):
     """
-    Demand-balanced auto-scheduler supporting multiple standing rules per driver:
+    Demand-balanced auto-scheduler supporting multiple standing rules per driver and prior-week continuity:
     - Step 0: Applies Fixed Days standing rules and enforces 'Cannot Work' blackout days ('🚫 Off').
     - Step 0b: Fulfills Weekly Quota standing rules (e.g., 2 days OPS-AM + 2 days Driver)
-      respecting 'Cannot Work' days, 'Rqst Off', and max consecutive days.
+      prioritizing prior-week worked days while respecting 'Cannot Work' days, 'Rqst Off', and max consecutive days.
     - Pass 1: Ensures every remaining unlocked driver receives at least `min_shifts_per_driver`
-      (2 shifts/week) in reliability-adjusted scorecard-rank order (with Option 1 bounce-back boost).
+      (2 shifts/week) in reliability-adjusted scorecard-rank order (with Option 1 bounce-back boost),
+      matching their prior-week workdays whenever capacity allows.
     - Pass 2: Tops up unlocked drivers up to `target_shifts_per_driver` (4 shifts/week)
-      within daily +20% overstrength targets.
+      within daily +20% overstrength targets, matching prior-week workdays first.
     """
     if schedule_df is None or schedule_df.empty:
         return schedule_df
@@ -962,6 +1006,15 @@ def auto_generate_pattern_weekly_schedule(
         for idx, row in df.iterrows()
     }
 
+    prior_worked_map = {
+        idx: _get_prior_week_worked_days(
+            str(row.get("Driver Name", "")).strip().lower(),
+            prev_week_schedule_df,
+            work_shifts,
+        )
+        for idx, row in df.iterrows()
+    }
+
     # Step 0b: Fulfill Weekly Quota Standing Rules (e.g. 2 days OPS-AM + 2 days Driver)
     for idx, row in df.iterrows():
         d_name = str(row.get("Driver Name", "")).strip().lower()
@@ -973,6 +1026,7 @@ def auto_generate_pattern_weekly_schedule(
         blocked_days = constraints["blocked_days"]
         driver_pref = pref_map.get(d_name, "Any").title()
         trailing_streak = trailing_streaks[idx]
+        prior_worked = prior_worked_map[idx]
 
         # Prioritize non-Driver quotas (like OPS-AM/OPS-PM) first, then Driver/ORE quotas
         sorted_quotas = sorted(
@@ -994,7 +1048,13 @@ def auto_generate_pattern_weekly_schedule(
                 continue
 
             candidate_indices = _ordered_candidate_day_indices(
-                df, day_headers, buffered_targets, work_shifts, driver_pref, allow_overflow=True
+                df,
+                day_headers,
+                buffered_targets,
+                work_shifts,
+                driver_pref,
+                allow_overflow=True,
+                prior_worked_prefixes=prior_worked,
             )
 
             for day_idx in candidate_indices:
@@ -1054,6 +1114,7 @@ def auto_generate_pattern_weekly_schedule(
             driver_pref = pref_map.get(d_name, "Any").title()
             driver_role = role_map.get(d_name, "Driver Associate").lower()
             trailing_streak = trailing_streaks[idx]
+            prior_worked = prior_worked_map[idx]
 
             candidate_indices = _ordered_candidate_day_indices(
                 df,
@@ -1062,6 +1123,7 @@ def auto_generate_pattern_weekly_schedule(
                 work_shifts,
                 driver_pref,
                 allow_overflow=allow_overflow_for_minimum,
+                prior_worked_prefixes=prior_worked,
             )
 
             for day_idx in candidate_indices:
