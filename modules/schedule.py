@@ -169,11 +169,16 @@ def _find_day_column(columns, day_prefix):
 
 
 def apply_standing_schedules_to_df(
-    schedule_df, day_headers, standing_rules_dict, overwrite_existing=False
+    schedule_df,
+    day_headers,
+    standing_rules_dict,
+    overwrite_existing=False,
+    expected_routes_dict=None,
 ):
     """
     Applies Fixed Days standing rules and 'Cannot Work' blackout days ('🚫 Off') to `schedule_df`.
     Never overwrites 'Rqst Off' (Long-Range PTO takes precedence) or manual overrides unless overwrite_existing=True.
+    Skips Fixed Days standing rules on days where expected_routes_dict[dh] <= 0 (closed/holiday days).
     """
     if (
         schedule_df is None
@@ -194,6 +199,15 @@ def apply_standing_schedules_to_df(
         if matched:
             day_prefix_to_header[d_prefix] = matched
 
+    closed_headers = set()
+    if expected_routes_dict:
+        for dh in day_headers:
+            try:
+                if int(expected_routes_dict.get(dh, 1)) <= 0:
+                    closed_headers.add(dh)
+            except Exception:
+                pass
+
     for idx, row in df.iterrows():
         dn_lower = str(row.get("Driver Name", "")).strip().lower()
         if dn_lower not in norm_rules:
@@ -203,12 +217,12 @@ def apply_standing_schedules_to_df(
         blocked_days = constraints["blocked_days"]
         fixed_shifts = constraints["fixed_shifts"]
 
-        # 1. Apply Fixed Working Days (skip any day marked Cannot Work)
+        # 1. Apply Fixed Working Days (skip any day marked Cannot Work or closed/0 routes)
         for d_prefix, fixed_shift in fixed_shifts.items():
             if d_prefix in blocked_days:
                 continue
             dh = day_prefix_to_header.get(d_prefix)
-            if not dh or dh not in df.columns:
+            if not dh or dh not in df.columns or dh in closed_headers:
                 continue
             curr_val = str(df.at[idx, dh]).strip()
             if curr_val == "Rqst Off":
@@ -882,7 +896,7 @@ def auto_generate_pattern_weekly_schedule(
 ):
     """
     Demand-balanced auto-scheduler supporting multiple standing rules per driver and prior-week continuity:
-    - Step 0: Applies Fixed Days standing rules and enforces 'Cannot Work' blackout days ('🚫 Off').
+    - Step 0: Applies Fixed Days standing rules (skipping 0-route days) and enforces 'Cannot Work' blackout days ('🚫 Off').
     - Step 0b: Fulfills Weekly Quota standing rules (e.g., 2 days OPS-AM + 2 days Driver)
       prioritizing prior-week worked days while respecting 'Cannot Work' days, 'Rqst Off', and max consecutive days.
     - Pass 1: Ensures every remaining unlocked driver receives at least `min_shifts_per_driver`
@@ -907,13 +921,14 @@ def auto_generate_pattern_weekly_schedule(
                 if val not in protected_statuses:
                     df.at[idx, dh] = ""
 
-    # Step 0: Apply Fixed Days standing rules and Cannot Work blackout days
+    # Step 0: Apply Fixed Days standing rules and Cannot Work blackout days (skipping closed days)
     if norm_rules:
         df = apply_standing_schedules_to_df(
             df,
             day_headers,
             norm_rules,
             overwrite_existing=clear_existing_non_pto,
+            expected_routes_dict=expected_routes_dict,
         )
 
     pref_map = {}
@@ -1069,8 +1084,8 @@ def auto_generate_pattern_weekly_schedule(
                 if existing_val != "" and existing_val.lower() not in ["none", "nan"]:
                     continue
 
-                # For Driver/ORE shifts, skip days with 0 expected routes
-                if target_shift in ["Driver", "ORE"] and buffered_targets[dh] <= 0:
+                # Skip closed/0-route days
+                if buffered_targets[dh] <= 0:
                     continue
 
                 if _would_exceed_consecutive_limit(
