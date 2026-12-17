@@ -107,6 +107,25 @@ def _invalidate_scheduler_caches():
     _cached_generate_schedule_pdf.clear()
 
 
+def _get_active_driver_names(drivers_df: pd.DataFrame) -> list:
+    """Returns unique active driver names (excluding any row marked Inactive)."""
+    if drivers_df is None or drivers_df.empty or "Driver Name" not in drivers_df.columns:
+        return []
+    if "Status" in drivers_df.columns:
+        active_mask = drivers_df["Status"].astype(str).str.strip().str.upper() != "INACTIVE"
+        filtered = drivers_df.loc[active_mask, "Driver Name"]
+    else:
+        filtered = drivers_df["Driver Name"]
+    return (
+        filtered.dropna()
+        .astype(str)
+        .str.strip()
+        .loc[lambda s: s != ""]
+        .unique()
+        .tolist()
+    )
+
+
 def _get_amazon_week_details(ref_date: datetime.date = None):
     """
     Calculates Amazon Sunday-Saturday week year, week number, date list, headers, and range label.
@@ -906,18 +925,7 @@ def render_scheduler_tab():
 
         # Load or Initialize Week Schedule (cached for 30s)
         raw_sched = _cached_load_week_schedule(yr, wk_num)
-        active_drivers = (
-            drivers_df[drivers_df["Status"].astype(str).str.upper() != "INACTIVE"][
-                "Driver Name"
-            ]
-            .dropna()
-            .astype(str)
-            .str.strip()
-            .unique()
-            .tolist()
-            if drivers_df is not None and not drivers_df.empty
-            else []
-        )
+        active_drivers = _get_active_driver_names(drivers_df)
 
         sched_rows = []
         existing_lookup = {}
@@ -925,10 +933,9 @@ def render_scheduler_tab():
             for _, r in raw_sched.iterrows():
                 existing_lookup[str(r["Driver Name"]).strip().lower()] = r
 
+        # Strictly use active drivers so Inactive members are removed immediately
         all_names = sorted(
-            set(active_drivers + [str(r["Driver Name"]).strip() for _, r in raw_sched.iterrows()])
-            if raw_sched is not None and not raw_sched.empty
-            else set(active_drivers),
+            set(active_drivers),
             key=lambda n: n.split()[0].upper() if n else "",
         )
 
@@ -962,7 +969,11 @@ def render_scheduler_tab():
         week_sched_df = pd.DataFrame(sched_rows)
         if not week_sched_df.empty:
             week_sched_df = apply_standing_schedules_to_df(
-                week_sched_df, day_headers, standing_rules, overwrite_existing=False
+                week_sched_df,
+                day_headers,
+                standing_rules,
+                overwrite_existing=False,
+                expected_routes_dict=expected_routes_dict,
             )
 
         # ---------------------------------------------------------
@@ -1385,12 +1396,20 @@ def render_scheduler_tab():
                 delta_cnt = drv_cnt - req_cnt
 
                 with cov_cols[i]:
-                    st.metric(
-                        label=f"{dh} Drivers",
-                        value=f"{drv_cnt} / {req_cnt}",
-                        delta=f"{delta_cnt:+d}" if delta_cnt != 0 else "On Target",
-                        delta_color="normal" if delta_cnt >= 0 else "inverse",
-                    )
+                    if req_cnt == 0:
+                        st.metric(
+                            label=f"{dh} Drivers",
+                            value="0 / 0" if drv_cnt == 0 else f"{drv_cnt} / 0",
+                            delta="Closed" if drv_cnt == 0 else f"+{drv_cnt} on 0-route day",
+                            delta_color="off" if drv_cnt == 0 else "inverse",
+                        )
+                    else:
+                        st.metric(
+                            label=f"{dh} Drivers",
+                            value=f"{drv_cnt} / {req_cnt}",
+                            delta=f"{delta_cnt:+d}" if delta_cnt != 0 else "On Target",
+                            delta_color="normal" if delta_cnt >= 0 else "inverse",
+                        )
                     ore_tag = f" | ORE: **{ore_cnt}**/**{rider_cnt}**" if (ore_cnt or rider_cnt) else ""
                     st.caption(
                         f"Swp: **{swp_cnt}** | Hlp: **{hlp_cnt}**{ore_tag}"
@@ -1400,7 +1419,7 @@ def render_scheduler_tab():
                     {
                         "Day": dh,
                         "Drivers (Sched / Req)": f"{drv_cnt} / {req_cnt}",
-                        "Driver Delta": f"{delta_cnt:+d}" if delta_cnt != 0 else "0",
+                        "Driver Delta": "Closed" if (req_cnt == 0 and drv_cnt == 0) else (f"{delta_cnt:+d}" if delta_cnt != 0 else "0"),
                         "ORE (Trainee)": ore_cnt,
                         "ORE - Rider (Trainer)": rider_cnt,
                         "Sweepers": swp_cnt,
@@ -1582,18 +1601,14 @@ def render_scheduler_tab():
     # ---------------------------------------------------------
     elif sub_nav == "🏖️ Long-Range PTO & Standing Schedules":
         c_left, c_right = st.columns(2)
+        active_driver_dropdown = sorted(_get_active_driver_names(drivers_df))
 
         with c_left:
             st.markdown("### 🏖️ Long-Range Time-Off / PTO Tracker")
             with st.form("add_pto_form", clear_on_submit=True):
-                driver_names = (
-                    sorted(drivers_df["Driver Name"].dropna().unique().tolist())
-                    if drivers_df is not None and not drivers_df.empty
-                    else []
-                )
                 pto_driver = (
-                    st.selectbox("Driver Name", options=driver_names)
-                    if driver_names
+                    st.selectbox("Driver Name", options=active_driver_dropdown)
+                    if active_driver_dropdown
                     else st.text_input("Driver Name")
                 )
                 d1, d2 = st.columns(2)
@@ -1652,14 +1667,9 @@ def render_scheduler_tab():
                 " weekly shift quotas (e.g., 2 days OPS-AM + 2 days Driver), or 'Cannot Work' blackout days (marked 🚫 Off)."
             )
 
-            driver_names = (
-                sorted(drivers_df["Driver Name"].dropna().unique().tolist())
-                if drivers_df is not None and not drivers_df.empty
-                else []
-            )
             rule_driver = (
-                st.selectbox("Select Team Member", options=driver_names, key="rule_driver_sel")
-                if driver_names
+                st.selectbox("Select Team Member", options=active_driver_dropdown, key="rule_driver_sel")
+                if active_driver_dropdown
                 else st.text_input("Team Member Name", key="rule_driver_txt")
             )
 
