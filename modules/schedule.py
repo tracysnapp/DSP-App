@@ -21,6 +21,7 @@ DAY_ORDER = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 FRONT_HALF_INDICES = [0, 1, 2, 3]  # Sun, Mon, Tue, Wed
 BACK_HALF_INDICES = [3, 4, 5, 6]  # Wed, Thu, Fri, Sat
 WORK_SHIFTS = ["Driver", "ORE", "ORE - Rider", "Sweeper", "Helper", "OPS-AM", "OPS-PM"]
+ROUTE_DRIVER_SHIFTS = ["Driver", "ORE"]
 
 
 def normalize_standing_rules(standing_rules_dict):
@@ -837,7 +838,7 @@ def _ordered_candidate_day_indices(
     df,
     day_headers,
     buffered_targets,
-    work_shifts,
+    route_driver_shifts,
     driver_pref,
     allow_overflow,
     prior_worked_prefixes=None,
@@ -846,7 +847,7 @@ def _ordered_candidate_day_indices(
     Returns day indices ordered by:
       1. Prior-week schedule continuity (days worked last week evaluated first for predictability)
       2. Driver shift preference ('Front' Sun-Wed vs 'Back' Wed-Sat vs 'Any')
-      3. Remaining daily route buffer capacity
+      3. Remaining daily route-driver buffer capacity (counting only Driver + ORE)
     """
     prior_worked_prefixes = prior_worked_prefixes or set()
 
@@ -854,7 +855,7 @@ def _ordered_candidate_day_indices(
         dh = day_headers[i]
         d_prefix = dh.split()[0]
         is_prior_day = 1 if d_prefix in prior_worked_prefixes else 0
-        rem_cap = buffered_targets[dh] - len(df[df[dh].isin(work_shifts)])
+        rem_cap = buffered_targets[dh] - len(df[df[dh].isin(route_driver_shifts)])
         if "Front" in driver_pref:
             is_pref_half = 1 if i in FRONT_HALF_INDICES else 0
         elif "Back" in driver_pref:
@@ -903,13 +904,14 @@ def auto_generate_pattern_weekly_schedule(
       (2 shifts/week) in reliability-adjusted scorecard-rank order (with Option 1 bounce-back boost),
       matching their prior-week workdays whenever capacity allows.
     - Pass 2: Tops up unlocked drivers up to `target_shifts_per_driver` (4 shifts/week)
-      within daily +20% overstrength targets, matching prior-week workdays first.
+      within daily +20% overstrength targets (counting only Driver + ORE), matching prior-week workdays first.
     """
     if schedule_df is None or schedule_df.empty:
         return schedule_df
 
     df = schedule_df.copy()
     work_shifts = list(WORK_SHIFTS)
+    route_driver_shifts = list(ROUTE_DRIVER_SHIFTS)
     protected_statuses = ["Rqst Off", "Off", "🚫 Off", "On-Call"]
 
     norm_rules = normalize_standing_rules(standing_rules_dict)
@@ -1002,7 +1004,7 @@ def auto_generate_pattern_weekly_schedule(
     df["__temp_score"] = df["Driver Name"].map(_row_priority_score)
     df = df.sort_values(by="__temp_score", ascending=False).reset_index(drop=True)
 
-    # Roster 20% overstrength from daily target to account for sweepers, helpers, and call-outs
+    # Roster 20% overstrength in Drivers/ORE only (OPS/Riders/Sweepers/Helpers don't eat route slots)
     buffered_targets = {
         dh: (
             int(math.ceil(expected_routes_dict.get(dh, 0) * 1.20))
@@ -1066,7 +1068,7 @@ def auto_generate_pattern_weekly_schedule(
                 df,
                 day_headers,
                 buffered_targets,
-                work_shifts,
+                route_driver_shifts,
                 driver_pref,
                 allow_overflow=True,
                 prior_worked_prefixes=prior_worked,
@@ -1135,7 +1137,7 @@ def auto_generate_pattern_weekly_schedule(
                 df,
                 day_headers,
                 buffered_targets,
-                work_shifts,
+                route_driver_shifts,
                 driver_pref,
                 allow_overflow=allow_overflow_for_minimum,
                 prior_worked_prefixes=prior_worked,
@@ -1158,8 +1160,9 @@ def auto_generate_pattern_weekly_schedule(
                 if buf_target <= 0:
                     continue
 
-                day_current_total = len(df[df[dh].isin(work_shifts)])
-                if day_current_total >= buf_target:
+                # Only count route-carrying shifts (Driver + ORE) toward the 20% overstrength cap
+                day_current_drivers = len(df[df[dh].isin(route_driver_shifts)])
+                if day_current_drivers >= buf_target:
                     continue
 
                 if _would_exceed_consecutive_limit(
