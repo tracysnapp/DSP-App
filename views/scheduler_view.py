@@ -1,6 +1,7 @@
 import datetime
 import hashlib
 import html
+import io
 import math
 import uuid
 import pandas as pd
@@ -91,7 +92,7 @@ def _cached_generate_schedule_pdf(
     revision_label: str,
 ) -> bytes:
     """Caches ReportLab PDF rendering keyed by schedule content hash."""
-    df = pd.read_json(sched_json, orient="split") if sched_json else pd.DataFrame()
+    df = pd.read_json(io.StringIO(sched_json), orient="split") if sched_json else pd.DataFrame()
     return generate_schedule_pdf(
         schedule_df=df,
         day_dates=list(day_dates_tuple),
