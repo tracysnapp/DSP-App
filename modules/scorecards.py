@@ -502,6 +502,10 @@ def calculate_unified_scorecard(
     summary["incident_penalty"] = 0.0
     summary["rescue_received_penalty"] = 0.0
     summary["rescue_performed_bonus"] = 0.0
+    summary["CDF_Count"] = 0
+    summary["Concessions_Count"] = 0
+    summary["RTS_Count"] = 0
+    summary["DVIC_Count"] = 0
     summary["Times Rescued"] = 0
     summary["Rescues Performed"] = 0
 
@@ -526,6 +530,7 @@ def calculate_unified_scorecard(
                     for _, r in group.iterrows()
                 )
                 summary.loc[summary["match_key"] == matched_key, "cdf_penalty"] += float(p)
+                summary.loc[summary["match_key"] == matched_key, "CDF_Count"] += int(len(group))
 
     # 3. Delivery Concessions / DNRs
     conc_df = load_df(concessions_file)
@@ -546,6 +551,7 @@ def calculate_unified_scorecard(
                     for _, r in group.iterrows()
                 )
                 summary.loc[summary["match_key"] == matched_key, "conc_penalty"] += float(p)
+                summary.loc[summary["match_key"] == matched_key, "Concessions_Count"] += int(len(group))
 
     # 4. Quality RTS File
     rts_df = load_df(rts_file)
@@ -592,6 +598,7 @@ def calculate_unified_scorecard(
             matched_key = find_best_driver_match(raw_k, primary_keys)
             if matched_key:
                 summary.loc[summary["match_key"] == matched_key, "rts_penalty"] += float(group["pts"].sum())
+                summary.loc[summary["match_key"] == matched_key, "RTS_Count"] += int((group["pts"] > 0).sum())
 
     # 5. DVIC Pre-Trip Inspection Audit Log
     dvic_df = load_df(dvic_file)
@@ -614,8 +621,9 @@ def calculate_unified_scorecard(
             for raw_k, group in dvic_df.groupby("raw_key"):
                 matched_key = find_best_driver_match(raw_k, primary_keys)
                 if matched_key:
-                    rushed_count = group["is_rushed"].sum()
+                    rushed_count = int(group["is_rushed"].sum())
                     summary.loc[summary["match_key"] == matched_key, "dvic_penalty"] += float(rushed_count * 5.0)
+                    summary.loc[summary["match_key"] == matched_key, "DVIC_Count"] += rushed_count
 
     # 6. Master Incidents Log Integration & Recognition Ineligibility Rules
     incidents_df = load_local_incidents_log()
@@ -740,7 +748,7 @@ def calculate_unified_scorecard(
     )
     summary["Unified_Composite_Score"] = summary["Unified_Composite_Score"].round(2)
 
-    # Preserve coaching penalty breakdowns in the master scorecard ledger
+    # Preserve coaching penalty breakdowns and counts in the master scorecard ledger
     summary = summary.rename(
         columns={
             "cdf_penalty": "CDF_Penalty",
@@ -969,33 +977,41 @@ def format_private_driver_scorecard_message(
     coaching_items = []
 
     cdf_pen = float(pd.to_numeric(row.get("CDF_Penalty", 0), errors="coerce") or 0.0)
-    if cdf_pen > 0:
-        coaching_items.append(
-            f"• **Customer Delivery Feedback (CDF):** Negative feedback recorded (-{cdf_pen:.0f} pts)"
-        )
+    cdf_cnt = int(pd.to_numeric(row.get("CDF_Count", 0), errors="coerce") or 0)
+    if cdf_cnt > 0:
+        lbl = "feedback" if cdf_cnt == 1 else "feedbacks"
+        coaching_items.append(f"• **Customer Delivery Feedback (CDF):** {cdf_cnt} negative {lbl}")
+    elif cdf_pen > 0:
+        coaching_items.append("• **Customer Delivery Feedback (CDF):** Negative feedback recorded")
 
     conc_pen = float(pd.to_numeric(row.get("Concessions_Penalty", 0), errors="coerce") or 0.0)
-    if conc_pen > 0:
-        coaching_items.append(
-            f"• **Delivery Concessions / DNRs:** Concession(s) recorded (-{conc_pen:.0f} pts)"
-        )
+    conc_cnt = int(pd.to_numeric(row.get("Concessions_Count", 0), errors="coerce") or 0)
+    if conc_cnt > 0:
+        lbl = "DNR / concession" if conc_cnt == 1 else "DNRs / concessions"
+        coaching_items.append(f"• **Delivery Concessions / DNRs:** {conc_cnt} {lbl}")
+    elif conc_pen > 0:
+        coaching_items.append("• **Delivery Concessions / DNRs:** Concession(s) recorded")
 
     rts_pen = float(pd.to_numeric(row.get("RTS_Penalty", 0), errors="coerce") or 0.0)
-    if rts_pen > 0:
-        coaching_items.append(
-            f"• **RTS Compliance:** Improper RTS attempt / missing contact (-{rts_pen:.0f} pts)"
-        )
+    rts_cnt = int(pd.to_numeric(row.get("RTS_Count", 0), errors="coerce") or 0)
+    if rts_cnt > 0:
+        lbl = "improper RTS attempt" if rts_cnt == 1 else "improper RTS attempts"
+        coaching_items.append(f"• **RTS Compliance:** {rts_cnt} {lbl}")
+    elif rts_pen > 0:
+        coaching_items.append("• **RTS Compliance:** Improper RTS attempt / missing contact")
 
     dvic_pen = float(pd.to_numeric(row.get("DVIC_Penalty", 0), errors="coerce") or 0.0)
-    if dvic_pen > 0:
-        rushed_cnt = int(round(dvic_pen / 5.0))
-        coaching_items.append(
-            f"• **DVIC Pre-Trip Inspections:** {rushed_cnt} rushed inspection(s) under 90s (-{dvic_pen:.0f} pts)"
-        )
+    dvic_cnt = int(pd.to_numeric(row.get("DVIC_Count", 0), errors="coerce") or 0)
+    if dvic_cnt == 0 and dvic_pen > 0:
+        dvic_cnt = int(round(dvic_pen / 5.0))
+    if dvic_cnt > 0:
+        lbl = "rushed inspection" if dvic_cnt == 1 else "rushed inspections"
+        coaching_items.append(f"• **DVIC Pre-Trip Inspections:** {dvic_cnt} {lbl} (< 90s)")
 
     if times_rescued > 0:
+        lbl = "time" if times_rescued == 1 else "times"
         coaching_items.append(
-            f"• **Rescues Received:** Rescued **{times_rescued}** time(s) for pace / behind on route"
+            f"• **Rescues Received:** Rescued **{times_rescued}** {lbl} (pace / behind on route)"
         )
 
     # Resolve Amazon Sun-Sat week window for live Attendance & Incident lookups
