@@ -948,7 +948,6 @@ def _discord_request_with_retry(method: str, url: str, headers: dict, json_paylo
                 retry_after = float(res.json().get("retry_after", 1.5))
             except Exception:
                 retry_after = 1.5
-            # Cap single wait so one rate limit doesn't hang the whole browser session
             time.sleep(min(retry_after + 0.25, 6.0))
             continue
 
@@ -957,15 +956,9 @@ def _discord_request_with_retry(method: str, url: str, headers: dict, json_paylo
 
 
 def _fetch_existing_scorecard_threads(bot_token: str, channel_id: str) -> dict:
-    """
-    Asks Discord directly for all existing active & archived private threads in
-    #my-scorecards. Returns {thread_name_lower: thread_id}.
-    Prevents duplicate threads even if master_drivers.xlsx wasn't saved yet.
-    """
     headers = {"Authorization": f"Bot {bot_token}"}
     thread_map = {}
 
-    # 1. Get guild_id from the channel
     try:
         chan_res = _discord_request_with_retry(
             "GET",
@@ -976,7 +969,6 @@ def _fetch_existing_scorecard_threads(bot_token: str, channel_id: str) -> dict:
     except Exception:
         guild_id = None
 
-    # 2. Fetch active threads in the guild and filter to this parent channel
     if guild_id:
         try:
             act_res = _discord_request_with_retry(
@@ -992,7 +984,6 @@ def _fetch_existing_scorecard_threads(bot_token: str, channel_id: str) -> dict:
         except Exception:
             pass
 
-    # 3. Fetch archived private threads in this channel
     try:
         arch_res = _discord_request_with_retry(
             "GET",
@@ -1010,7 +1001,6 @@ def _fetch_existing_scorecard_threads(bot_token: str, channel_id: str) -> dict:
 
 
 def _thread_already_has_week(bot_token: str, thread_id: str, week_str: str) -> bool:
-    """Checks the latest 3 messages in the thread to avoid duplicate weekly posts."""
     headers = {"Authorization": f"Bot {bot_token}"}
     marker = f"Weekly Scorecard — {str(week_str).strip()}"
     try:
@@ -1207,16 +1197,15 @@ def push_weekly_scorecards_to_discord(
     bot_token: str = None,
     channel_id: str = None,
     progress_callback=None,
-    batch_limit: int = 30,
+    batch_limit: int = None,
 ) -> dict:
     """
-    Discord-authoritative push:
+    Discord-authoritative push for a single batch (or full df).
     1. Fetches all existing active/archived private threads from Discord first so
        it NEVER creates duplicate threads.
     2. Checks each thread's latest messages before posting so it NEVER sends
        duplicate scorecards for the same week.
-    3. Sends at most `batch_limit` new messages per click (default 30) so Cloud
-       Run never times out mid-loop. Click again to finish the next batch.
+    3. Saves master_drivers.xlsx once in `finally:` and clears cache.
     """
     token = (bot_token or os.environ.get("DISCORD_BOT_TOKEN", "")).strip()
     chan_id = (channel_id or os.environ.get("SCORECARDS_CHANNEL_ID", "")).strip()
@@ -1292,7 +1281,6 @@ def push_weekly_scorecards_to_discord(
                 skipped_no_id.append(matched_name)
                 continue
 
-            # Resolve thread ID from Excel OR directly from Discord's existing threads
             expected_thread_key = f"{matched_name} - Scorecards"[:95].strip().lower()
             thread_id = _clean_discord_id(d_row.get("Scorecard_Thread_ID", ""))
             if not thread_id and expected_thread_key in existing_threads:
@@ -1300,7 +1288,6 @@ def push_weekly_scorecards_to_discord(
                 roster.loc[match_mask, "Scorecard_Thread_ID"] = str(thread_id)
                 roster_dirty = True
 
-            # Skip if already marked sent in Excel OR already posted inside the Discord thread
             if str(d_row.get("Last_Scorecard_Week_Sent", "")).strip() == target_week:
                 continue
             if thread_id and _thread_already_has_week(token, thread_id, target_week):
@@ -1308,7 +1295,7 @@ def push_weekly_scorecards_to_discord(
                 roster_dirty = True
                 continue
 
-            if sent_count >= batch_limit:
+            if batch_limit and sent_count >= batch_limit:
                 break
 
             msg_text = format_private_driver_scorecard_message(
