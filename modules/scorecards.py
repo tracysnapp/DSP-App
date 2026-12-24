@@ -945,6 +945,18 @@ def _clean_discord_id(val) -> str:
     return re.sub(r"\D", "", s)
 
 
+def _save_roster_preserving_discord_ids(roster_df: pd.DataFrame):
+    """Forces Discord ID columns to clean strings before persisting to master_drivers.xlsx."""
+    for col in ["Discord_ID", "Scorecard_Thread_ID"]:
+        if col in roster_df.columns:
+            roster_df[col] = roster_df[col].apply(_clean_discord_id).astype(str)
+    if "Last_Scorecard_Week_Sent" in roster_df.columns:
+        roster_df["Last_Scorecard_Week_Sent"] = (
+            roster_df["Last_Scorecard_Week_Sent"].fillna("").astype(str).str.strip()
+        )
+    safe_save_dataframe(roster_df, MASTER_DRIVERS_PATH)
+
+
 def format_private_driver_scorecard_message(
     row: pd.Series,
     week_str: str,
@@ -1090,6 +1102,28 @@ def format_private_driver_scorecard_message(
     return "\n".join(lines)
 
 
+def _discord_request_with_retry(method: str, url: str, headers: dict, json_payload=None, max_retries=3):
+    """Performs a Discord REST API request with automatic retry on HTTP 429 rate limits."""
+    for attempt in range(max_retries):
+        if method.upper() == "POST":
+            res = requests.post(url, headers=headers, json=json_payload, timeout=15)
+        elif method.upper() == "PUT":
+            res = requests.put(url, headers=headers, timeout=15)
+        else:
+            raise ValueError(f"Unsupported HTTP method: {method}")
+
+        if res.status_code == 429 and attempt < max_retries - 1:
+            try:
+                retry_after = float(res.json().get("retry_after", 1.5))
+            except Exception:
+                retry_after = 1.5
+            time.sleep(min(retry_after + 0.25, 10.0))
+            continue
+
+        res.raise_for_status()
+        return res
+
+
 def create_private_scorecard_thread(
     bot_token: str,
     channel_id: str,
@@ -1108,13 +1142,11 @@ def create_private_scorecard_thread(
         "invitable": False,
         "auto_archive_duration": 10080,  # 7 days
     }
-    res = requests.post(url, headers=headers, json=payload, timeout=15)
-    res.raise_for_status()
+    res = _discord_request_with_retry("POST", url, headers=headers, json_payload=payload)
     thread_id = str(res.json()["id"])
 
     add_url = f"https://discord.com/api/v10/channels/{thread_id}/thread-members/{discord_user_id}"
-    add_res = requests.put(add_url, headers=headers, timeout=15)
-    add_res.raise_for_status()
+    _discord_request_with_retry("PUT", add_url, headers=headers)
 
     return thread_id
 
@@ -1126,8 +1158,7 @@ def post_scorecard_to_thread(bot_token: str, thread_id: str, message_text: str):
         "Content-Type": "application/json",
     }
     url = f"https://discord.com/api/v10/channels/{thread_id}/messages"
-    res = requests.post(url, headers=headers, json={"content": message_text}, timeout=15)
-    res.raise_for_status()
+    _discord_request_with_retry("POST", url, headers=headers, json_payload={"content": message_text})
 
 
 def push_weekly_scorecards_to_discord(
@@ -1140,8 +1171,9 @@ def push_weekly_scorecards_to_discord(
 ) -> dict:
     """
     Pushes individual coaching-focused weekly scorecards into each active driver's
-    private Discord thread. Automatically creates threads and saves new
-    Scorecard_Thread_ID values to master_drivers.xlsx.
+    private Discord thread. Persists new Scorecard_Thread_ID and
+    Last_Scorecard_Week_Sent values immediately after each driver so an
+    interrupted run can safely resume without duplicate threads or messages.
     """
     token = (bot_token or os.environ.get("DISCORD_BOT_TOKEN", "")).strip()
     chan_id = (channel_id or os.environ.get("SCORECARDS_CHANNEL_ID", "")).strip()
@@ -1175,6 +1207,13 @@ def push_weekly_scorecards_to_discord(
         else:
             roster[col] = roster[col].apply(_clean_discord_id)
 
+    if "Last_Scorecard_Week_Sent" not in roster.columns:
+        roster["Last_Scorecard_Week_Sent"] = ""
+    else:
+        roster["Last_Scorecard_Week_Sent"] = (
+            roster["Last_Scorecard_Week_Sent"].fillna("").astype(str).str.strip()
+        )
+
     # Load live logs once so every driver gets their exact attendance/incident breakdown
     attendance_df = load_local_attendance_log()
     incidents_df = load_local_incidents_log()
@@ -1185,6 +1224,7 @@ def push_weekly_scorecards_to_discord(
     skipped_no_id = []
     failed = []
     roster_dirty = False
+    target_week = str(week_str).strip()
 
     total = len(week_df)
     for step, (_, s_row) in enumerate(week_df.iterrows(), start=1):
@@ -1201,6 +1241,11 @@ def push_weekly_scorecards_to_discord(
         d_row = roster[match_mask].iloc[0]
 
         if str(d_row.get("Status", "")).strip().upper() == "INACTIVE":
+            continue
+
+        # Skip drivers who already received this week's scorecard (safe auto-resume)
+        last_sent = str(d_row.get("Last_Scorecard_Week_Sent", "")).strip()
+        if last_sent == target_week:
             continue
 
         discord_id = _clean_discord_id(d_row.get("Discord_ID", ""))
@@ -1227,18 +1272,19 @@ def push_weekly_scorecards_to_discord(
                 roster.loc[match_mask, "Scorecard_Thread_ID"] = str(thread_id)
                 created_threads += 1
                 roster_dirty = True
+                # Persist immediately so a refresh/timeout never loses a newly created thread ID
+                _save_roster_preserving_discord_ids(roster)
 
             post_scorecard_to_thread(bot_token=token, thread_id=thread_id, message_text=msg_text)
+            roster.loc[match_mask, "Last_Scorecard_Week_Sent"] = target_week
+            roster_dirty = True
+            _save_roster_preserving_discord_ids(roster)
             sent_count += 1
-            time.sleep(0.5)  # Stay well within Discord per-channel rate limits
+            time.sleep(0.35)  # Faster while still staying within Discord rate limits
         except Exception as e:
             failed.append(f"{matched_name}: {e}")
 
     if roster_dirty:
-        for col in ["Discord_ID", "Scorecard_Thread_ID"]:
-            if col in roster.columns:
-                roster[col] = roster[col].apply(_clean_discord_id).astype(str)
-        safe_save_dataframe(roster, MASTER_DRIVERS_PATH)
         load_local_drivers.clear()
 
     return {
