@@ -932,11 +932,17 @@ def _clean_discord_id(val) -> str:
     if pd.isna(val):
         return ""
     s = str(val).strip()
+    if s.lower() in ["", "nan", "none", "null", "<na>"]:
+        return ""
+    # Handle float / scientific notation (e.g., '1.5857472247201836e+18' or '12345.0')
+    try:
+        if "e" in s.lower() or "." in s:
+            s = str(int(float(s)))
+    except Exception:
+        pass
     if s.endswith(".0"):
         s = s[:-2]
-    if s.lower() in ["nan", "none", "null", "<na>"]:
-        return ""
-    return s
+    return re.sub(r"\D", "", s)
 
 
 def format_private_driver_scorecard_message(
@@ -1220,7 +1226,7 @@ def push_weekly_scorecards_to_discord(
                     driver_name=matched_name,
                     discord_user_id=discord_id,
                 )
-                roster.loc[match_mask, "Scorecard_Thread_ID"] = thread_id
+                roster.loc[match_mask, "Scorecard_Thread_ID"] = str(thread_id)
                 created_threads += 1
                 roster_dirty = True
 
@@ -1231,6 +1237,9 @@ def push_weekly_scorecards_to_discord(
             failed.append(f"{matched_name}: {e}")
 
     if roster_dirty:
+        for col in ["Discord_ID", "Scorecard_Thread_ID"]:
+            if col in roster.columns:
+                roster[col] = roster[col].apply(_clean_discord_id).astype(str)
         safe_save_dataframe(roster, MASTER_DRIVERS_PATH)
         load_local_drivers.clear()
 
