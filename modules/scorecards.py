@@ -1160,7 +1160,13 @@ def create_private_scorecard_thread(
     channel_id: str,
     driver_name: str,
     discord_user_id: str,
-) -> str:
+):
+    """
+    Creates a private thread and attempts to add the driver.
+    Returns (thread_id, member_warning_or_None) so a 404 on thread-members
+    (e.g., bad/truncated Discord ID or user left server) never throws away the
+    new thread_id or skips saving it.
+    """
     headers = {
         "Authorization": f"Bot {bot_token}",
         "Content-Type": "application/json",
@@ -1175,10 +1181,19 @@ def create_private_scorecard_thread(
     res = _discord_request_with_retry("POST", url, headers=headers, json_payload=payload)
     thread_id = str(res.json()["id"])
 
+    time.sleep(0.4)
     add_url = f"https://discord.com/api/v10/channels/{thread_id}/thread-members/{discord_user_id}"
-    _discord_request_with_retry("PUT", add_url, headers=headers)
+    member_warning = None
+    try:
+        _discord_request_with_retry("PUT", add_url, headers=headers)
+    except requests.exceptions.HTTPError as e:
+        status_code = e.response.status_code if e.response is not None else None
+        if status_code == 404:
+            member_warning = f"Could not add Discord ID {discord_user_id} (404 Not Found — verify ID / server membership)"
+        else:
+            member_warning = f"Could not add Discord ID {discord_user_id}: {e}"
 
-    return thread_id
+    return thread_id, member_warning
 
 
 def post_scorecard_to_thread(bot_token: str, thread_id: str, message_text: str):
@@ -1307,7 +1322,7 @@ def push_weekly_scorecards_to_discord(
 
             try:
                 if not thread_id:
-                    thread_id = create_private_scorecard_thread(
+                    thread_id, member_warn = create_private_scorecard_thread(
                         bot_token=token,
                         channel_id=chan_id,
                         driver_name=matched_name,
@@ -1317,6 +1332,8 @@ def push_weekly_scorecards_to_discord(
                     existing_threads[expected_thread_key] = str(thread_id)
                     created_threads += 1
                     roster_dirty = True
+                    if member_warn:
+                        failed.append(f"{matched_name}: {member_warn}")
 
                 post_scorecard_to_thread(bot_token=token, thread_id=thread_id, message_text=msg_text)
                 roster.loc[match_mask, "Last_Scorecard_Week_Sent"] = target_week
