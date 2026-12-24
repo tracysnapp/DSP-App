@@ -117,6 +117,8 @@ def _compare_cortex_import(existing_df: pd.DataFrame, imported_df: pd.DataFrame)
                     if pd.notna(i_row.get("Overall Score"))
                     else 100.0,
                     "Standing": _clean_cell(i_row.get("Standing", "Fantastic")) or "Fantastic",
+                    "Discord_ID": "",
+                    "Scorecard_Thread_ID": "",
                 }
             )
         else:
@@ -195,6 +197,18 @@ def render_driver_directory_tab():
     if drivers_df is None or drivers_df.empty:
         drivers_df = load_local_drivers()
         st.session_state["drivers_df"] = drivers_df
+
+    # Ensure Discord columns exist and stay as strings (prevents scientific notation)
+    for col in ["Discord_ID", "Scorecard_Thread_ID"]:
+        if col not in drivers_df.columns:
+            drivers_df[col] = ""
+        else:
+            drivers_df[col] = (
+                drivers_df[col]
+                .fillna("")
+                .astype(str)
+                .str.replace(r"\.0$", "", regex=True)
+            )
 
     # Always pull fresh from cached loader so logs created in Dispatch Roster appear immediately
     att_log_df = load_local_attendance_log()
@@ -460,7 +474,7 @@ def render_driver_directory_tab():
                         st.markdown("##### 🔄 Existing Drivers with Updated Fields")
                         st.caption(
                             "Custom directory fields (Role, Schedule Preference, Score,"
-                            " Standing) are always preserved."
+                            " Standing, Discord ID) are always preserved."
                         )
                         chg_staging_df = pd.DataFrame(
                             [
@@ -640,6 +654,10 @@ def render_driver_directory_tab():
                 width="small",
             ),
             "Standing": st.column_config.TextColumn("Standing", width="small"),
+            "Discord_ID": st.column_config.TextColumn("Discord ID", width="medium"),
+            "Scorecard_Thread_ID": st.column_config.TextColumn(
+                "Thread ID", width="medium", disabled=True
+            ),
         }
 
         can_add_rows = status_filter == "All" and not name_search
