@@ -1,14 +1,19 @@
 import datetime
+import os
 import re
+import time
 import pandas as pd
+import requests
 from difflib import SequenceMatcher
 from engine import (
+    MASTER_DRIVERS_PATH,
     SCORECARDS_PATH,
     get_local_now,
-    safe_save_dataframe,
+    load_dataframe_auto,
+    load_local_drivers,
     load_local_incidents_log,
     load_local_rescues_log,
-    load_dataframe_auto,
+    safe_save_dataframe,
 )
 
 
@@ -903,3 +908,210 @@ def get_all_time_leaderboard(
 
     final_leaderboard = pd.concat([eligible_df, unranked_df], ignore_index=True)
     return final_leaderboard[cols_order]
+
+
+# ---------------------------------------------------------
+# DISCORD PRIVATE THREAD SCORECARD PUSH HELPERS
+# ---------------------------------------------------------
+def _clean_discord_id(val) -> str:
+    if pd.isna(val):
+        return ""
+    s = str(val).strip()
+    if s.endswith(".0"):
+        s = s[:-2]
+    if s.lower() in ["nan", "none", "null", "<na>"]:
+        return ""
+    return s
+
+
+def format_private_driver_scorecard_message(row: pd.Series, week_str: str) -> str:
+    """Formats a private, driver-friendly weekly scorecard message for Discord."""
+    driver_name = str(row.get("Driver Name", "Driver")).strip()
+    overall_score = float(pd.to_numeric(row.get("Overall Score", 0), errors="coerce") or 0.0)
+    composite_score = float(
+        pd.to_numeric(row.get("Unified_Composite_Score", overall_score), errors="coerce") or overall_score
+    )
+    quality_score = float(
+        pd.to_numeric(row.get("Granular_Quality_Score", 0), errors="coerce") or 0.0
+    )
+    standing = str(row.get("Overall Standing", "N/A")).strip()
+    pkgs = int(pd.to_numeric(row.get("Packages Delivered", 0), errors="coerce") or 0)
+    fico = float(pd.to_numeric(row.get("FICO", 0), errors="coerce") or 0.0)
+    pod_str = str(row.get("POD %", "")).strip()
+    rescues_perf = int(pd.to_numeric(row.get("Rescues Performed", 0), errors="coerce") or 0)
+    times_rescued = int(pd.to_numeric(row.get("Times Rescued", 0), errors="coerce") or 0)
+
+    lines = [
+        f"📊 **Weekly Scorecard — {week_str}**",
+        f"Hi **{driver_name}**, here is your private weekly performance summary:",
+        "",
+        f"• **Overall Standing:** **{standing}**",
+        f"• **Amazon Overall Score:** **{overall_score:.2f}**",
+        f"• **JNA Composite DQI:** **{composite_score:.2f}**",
+        f"• **Granular Quality Score:** **{quality_score:.2f}**",
+        f"• **Packages Delivered:** **{pkgs:,}**",
+    ]
+    if fico > 0:
+        lines.append(f"• **FICO Safety Score:** **{fico:.0f}**")
+    if pod_str and pod_str.lower() not in ["nan", "none", ""]:
+        lines.append(f"• **POD %:** **{pod_str}**")
+    if rescues_perf > 0 or times_rescued > 0:
+        lines.append(f"• **Rescues Performed:** **{rescues_perf}** | **Times Rescued:** **{times_rescued}**")
+
+    elig = bool(row.get("Recognition_Eligible", True))
+    reason = str(row.get("Ineligibility_Reason", "")).strip()
+    if not elig and reason and reason.lower() != "eligible":
+        lines.append(f"• **Recognition Status:** ⚠️ {reason}")
+
+    lines.append("")
+    lines.append("_Reply here if you have any questions about your scorecard!_")
+    return "\n".join(lines)
+
+
+def create_private_scorecard_thread(
+    bot_token: str,
+    channel_id: str,
+    driver_name: str,
+    discord_user_id: str,
+) -> str:
+    """Creates a private thread in #my-scorecards and adds the driver to it."""
+    headers = {
+        "Authorization": f"Bot {bot_token}",
+        "Content-Type": "application/json",
+    }
+    url = f"https://discord.com/api/v10/channels/{channel_id}/threads"
+    payload = {
+        "name": f"{driver_name} - Scorecards"[:95],
+        "type": 12,  # GUILD_PRIVATE_THREAD
+        "invitable": False,
+        "auto_archive_duration": 10080,  # 7 days
+    }
+    res = requests.post(url, headers=headers, json=payload, timeout=15)
+    res.raise_for_status()
+    thread_id = str(res.json()["id"])
+
+    add_url = f"https://discord.com/api/v10/channels/{thread_id}/thread-members/{discord_user_id}"
+    add_res = requests.put(add_url, headers=headers, timeout=15)
+    add_res.raise_for_status()
+
+    return thread_id
+
+
+def post_scorecard_to_thread(bot_token: str, thread_id: str, message_text: str):
+    """Posts a formatted weekly scorecard message to the driver's private thread."""
+    headers = {
+        "Authorization": f"Bot {bot_token}",
+        "Content-Type": "application/json",
+    }
+    url = f"https://discord.com/api/v10/channels/{thread_id}/messages"
+    res = requests.post(url, headers=headers, json={"content": message_text}, timeout=15)
+    res.raise_for_status()
+
+
+def push_weekly_scorecards_to_discord(
+    week_df: pd.DataFrame,
+    drivers_df: pd.DataFrame,
+    week_str: str,
+    bot_token: str = None,
+    channel_id: str = None,
+    progress_callback=None,
+) -> dict:
+    """
+    Pushes individual weekly scorecards into each active driver's private Discord thread.
+    Automatically creates threads and saves new Scorecard_Thread_ID values to master_drivers.xlsx.
+    """
+    token = (bot_token or os.environ.get("DISCORD_BOT_TOKEN", "")).strip()
+    chan_id = (channel_id or os.environ.get("SCORECARDS_CHANNEL_ID", "")).strip()
+
+    if not token or not chan_id:
+        return {
+            "ok": False,
+            "error": "Missing DISCORD_BOT_TOKEN or SCORECARDS_CHANNEL_ID.",
+            "sent": 0,
+            "created_threads": 0,
+            "skipped_no_id": [],
+            "failed": [],
+            "updated_drivers_df": drivers_df,
+        }
+
+    if drivers_df is None or drivers_df.empty:
+        return {
+            "ok": False,
+            "error": "Master driver directory is empty.",
+            "sent": 0,
+            "created_threads": 0,
+            "skipped_no_id": [],
+            "failed": [],
+            "updated_drivers_df": drivers_df,
+        }
+
+    roster = drivers_df.copy()
+    for col in ["Discord_ID", "Scorecard_Thread_ID"]:
+        if col not in roster.columns:
+            roster[col] = ""
+        else:
+            roster[col] = roster[col].apply(_clean_discord_id)
+
+    roster_names = roster["Driver Name"].astype(str).str.strip().tolist()
+    sent_count = 0
+    created_threads = 0
+    skipped_no_id = []
+    failed = []
+    roster_dirty = False
+
+    total = len(week_df)
+    for step, (_, s_row) in enumerate(week_df.iterrows(), start=1):
+        sc_driver_name = str(s_row.get("Driver Name", "")).strip()
+        if progress_callback:
+            progress_callback(step, total, sc_driver_name)
+
+        matched_name = find_best_driver_match(sc_driver_name, roster_names, threshold=0.82)
+        if not matched_name:
+            skipped_no_id.append(f"{sc_driver_name} (not in roster)")
+            continue
+
+        match_mask = roster["Driver Name"].astype(str).str.strip() == matched_name
+        d_row = roster[match_mask].iloc[0]
+
+        if str(d_row.get("Status", "")).strip().upper() == "INACTIVE":
+            continue
+
+        discord_id = _clean_discord_id(d_row.get("Discord_ID", ""))
+        if not discord_id:
+            skipped_no_id.append(matched_name)
+            continue
+
+        thread_id = _clean_discord_id(d_row.get("Scorecard_Thread_ID", ""))
+        msg_text = format_private_driver_scorecard_message(s_row, week_str)
+
+        try:
+            if not thread_id:
+                thread_id = create_private_scorecard_thread(
+                    bot_token=token,
+                    channel_id=chan_id,
+                    driver_name=matched_name,
+                    discord_user_id=discord_id,
+                )
+                roster.loc[match_mask, "Scorecard_Thread_ID"] = thread_id
+                created_threads += 1
+                roster_dirty = True
+
+            post_scorecard_to_thread(bot_token=token, thread_id=thread_id, message_text=msg_text)
+            sent_count += 1
+            time.sleep(0.5)  # Stay well within Discord per-channel rate limits
+        except Exception as e:
+            failed.append(f"{matched_name}: {e}")
+
+    if roster_dirty:
+        safe_save_dataframe(roster, MASTER_DRIVERS_PATH)
+        load_local_drivers.clear()
+
+    return {
+        "ok": True,
+        "error": "",
+        "sent": sent_count,
+        "created_threads": created_threads,
+        "skipped_no_id": skipped_no_id,
+        "failed": failed,
+        "updated_drivers_df": roster,
+    }
