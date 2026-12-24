@@ -654,10 +654,10 @@ def render_scorecards_tab():
         st.markdown("---")
 
         # Private Weekly Scorecards Push (Private Threads in #my-scorecards)
-        st.markdown("#### 🔒 Push Private Weekly Scorecards to Drivers (Threads)")
+        st.markdown("#### 🔒 Push Private Weekly Scorecards to Drivers (Batched)")
         st.caption(
-            "Sends each active driver's individual coaching scorecard into their own private thread inside `#my-scorecards`. "
-            "New threads are created automatically and saved to `master_drivers.xlsx`."
+            "Sends each active driver's individual coaching scorecard into their own private thread inside `#my-scorecards` in safe batches of 30. "
+            "Existing threads are reused automatically, and drivers who already received this week's scorecard are skipped."
         )
 
         if not w_df.empty:
@@ -692,49 +692,66 @@ def render_scorecards_tab():
                 key="sc_discord_channel_id",
             )
 
-        if st.button(
-            f"🔒 Push {rec_week} Private Scorecards to Discord",
-            type="primary",
-            use_container_width=True,
-            key="push_private_sc_discord_btn",
-        ):
-            drivers_df = st.session_state.get("drivers_df")
-            if drivers_df is None or drivers_df.empty:
-                drivers_df = load_local_drivers()
-                st.session_state["drivers_df"] = drivers_df
+        BATCH_SIZE = 30
+        sorted_w_df = w_df.sort_values(by="Driver Name").reset_index(drop=True)
+        total_drivers = len(sorted_w_df)
+        num_batches = (total_drivers + BATCH_SIZE - 1) // BATCH_SIZE if total_drivers > 0 else 0
 
-            progress_bar = st.progress(0.0, text="Starting private scorecard push...")
+        if num_batches > 0:
+            batch_cols = st.columns(min(num_batches, 4))
+            for b_idx in range(num_batches):
+                start_i = b_idx * BATCH_SIZE
+                end_i = min(start_i + BATCH_SIZE, total_drivers)
+                batch_df = sorted_w_df.iloc[start_i:end_i]
+                btn_label = f"🔒 Batch {b_idx + 1} ({start_i + 1}–{end_i})"
 
-            def _update_prog(step, total, dname):
-                pct = step / max(total, 1)
-                progress_bar.progress(pct, text=f"Sending {step}/{total}: {dname}")
+                with batch_cols[b_idx % len(batch_cols)]:
+                    if st.button(
+                        btn_label,
+                        type="primary",
+                        use_container_width=True,
+                        key=f"push_private_sc_batch_{rec_week}_{b_idx}",
+                    ):
+                        drivers_df = st.session_state.get("drivers_df")
+                        if drivers_df is None or drivers_df.empty:
+                            drivers_df = load_local_drivers()
+                            st.session_state["drivers_df"] = drivers_df
 
-            result = push_weekly_scorecards_to_discord(
-                week_df=w_df,
-                drivers_df=drivers_df,
-                week_str=str(rec_week),
-                bot_token=bot_token_input,
-                channel_id=channel_id_input,
-                progress_callback=_update_prog,
-            )
-            progress_bar.empty()
+                        progress_bar = st.progress(0.0, text=f"Starting Batch {b_idx + 1}...")
 
-            if not result["ok"]:
-                st.error(result["error"])
-            else:
-                st.session_state["drivers_df"] = result["updated_drivers_df"]
-                st.success(
-                    f"Sent **{result['sent']}** private scorecard(s) for **{rec_week}** "
-                    f"(created **{result['created_threads']}** new private thread(s))."
-                )
-                log_dispatch_action(
-                    f"Pushed {result['sent']} private weekly scorecards ({rec_week}) to Discord threads.",
-                    username=st.session_state.get("user_name"),
-                )
-                if result["skipped_no_id"]:
-                    with st.expander(f"Skipped {len(result['skipped_no_id'])} driver(s) missing Discord ID"):
-                        st.write(", ".join(result["skipped_no_id"]))
-                if result["failed"]:
-                    with st.expander(f"⚠️ {len(result['failed'])} error(s)"):
-                        for err in result["failed"]:
-                            st.error(err)
+                        def _update_prog(step, total, dname):
+                            pct = step / max(total, 1)
+                            progress_bar.progress(
+                                pct,
+                                text=f"Batch {b_idx + 1} — {step}/{total}: {dname}",
+                            )
+
+                        result = push_weekly_scorecards_to_discord(
+                            week_df=batch_df,
+                            drivers_df=drivers_df,
+                            week_str=str(rec_week),
+                            bot_token=bot_token_input,
+                            channel_id=channel_id_input,
+                            progress_callback=_update_prog,
+                        )
+                        progress_bar.empty()
+
+                        if not result["ok"]:
+                            st.error(result["error"])
+                        else:
+                            st.session_state["drivers_df"] = result["updated_drivers_df"]
+                            st.success(
+                                f"**Batch {b_idx + 1} complete!** Sent **{result['sent']}** private scorecard(s) "
+                                f"for **{rec_week}** (created **{result['created_threads']}** new private thread(s))."
+                            )
+                            log_dispatch_action(
+                                f"Pushed Batch {b_idx + 1} ({start_i + 1}–{end_i}): {result['sent']} private weekly scorecards ({rec_week}) to Discord threads.",
+                                username=st.session_state.get("user_name"),
+                            )
+                            if result["skipped_no_id"]:
+                                with st.expander(f"Skipped {len(result['skipped_no_id'])} driver(s) missing Discord ID"):
+                                    st.write(", ".join(result["skipped_no_id"]))
+                            if result["failed"]:
+                                with st.expander(f"⚠️ {len(result['failed'])} error(s)"):
+                                    for err in result["failed"]:
+                                        st.error(err)
