@@ -206,6 +206,8 @@ def process_driver_data(drivers_df):
                 "Preferred Shifts",
                 "Overall Score",
                 "Standing",
+                "Discord_ID",
+                "Scorecard_Thread_ID",
             ]
         )
 
@@ -238,6 +240,18 @@ def process_driver_data(drivers_df):
     )
     out["Overall Score"] = pd.to_numeric(df[score_col], errors="coerce").fillna(100.0).astype(float) if score_col else 100.0
     out["Standing"] = df[standing_col].fillna("Fantastic").astype(str).str.strip() if standing_col else "Fantastic"
+
+    # Preserve Discord IDs and Thread IDs as clean strings (prevents float/scientific notation)
+    out["Discord_ID"] = (
+        df["Discord_ID"].fillna("").astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+        if "Discord_ID" in df.columns
+        else ""
+    )
+    out["Scorecard_Thread_ID"] = (
+        df["Scorecard_Thread_ID"].fillna("").astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+        if "Scorecard_Thread_ID" in df.columns
+        else ""
+    )
 
     return out
 
