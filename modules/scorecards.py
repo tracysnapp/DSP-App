@@ -1087,8 +1087,6 @@ def format_private_driver_scorecard_message(
     if not elig and reason and reason.lower() != "eligible":
         lines.append(f"\n⚠️ **Recognition Status:** {reason}")
 
-    lines.append("")
-    lines.append("_Reply here if you have any questions about your scorecard!_")
     return "\n".join(lines)
 
 
