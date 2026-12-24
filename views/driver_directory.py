@@ -52,6 +52,13 @@ def _clean_cell(val) -> str:
     return "" if s.lower() in ["nan", "none", "null", "<na>"] else s
 
 
+def _clean_discord_id(val) -> str:
+    s = _clean_cell(val)
+    if s.endswith(".0"):
+        s = s[:-2]
+    return s
+
+
 def _compare_cortex_import(existing_df: pd.DataFrame, imported_df: pd.DataFrame) -> dict:
     """
     Compares a processed Cortex associate export against the existing Master Driver Directory
@@ -203,12 +210,7 @@ def render_driver_directory_tab():
         if col not in drivers_df.columns:
             drivers_df[col] = ""
         else:
-            drivers_df[col] = (
-                drivers_df[col]
-                .fillna("")
-                .astype(str)
-                .str.replace(r"\.0$", "", regex=True)
-            )
+            drivers_df[col] = drivers_df[col].apply(_clean_discord_id)
 
     # Always pull fresh from cached loader so logs created in Dispatch Roster appear immediately
     att_log_df = load_local_attendance_log()
@@ -290,7 +292,7 @@ def render_driver_directory_tab():
                 name_search = (
                     st.text_input(
                         "Search Driver",
-                        placeholder="Filter by name, ID, or role...",
+                        placeholder="Filter by name, ID, Discord ID, or role...",
                         key="driver_search_box",
                     )
                     .strip()
@@ -306,6 +308,120 @@ def render_driver_directory_tab():
                 use_container_width=True,
                 key="save_drivers_top_btn",
             )
+
+        # -----------------------------------------------------
+        # ADD NEW DRIVER FORM
+        # -----------------------------------------------------
+        with st.expander("➕ Add New Driver", expanded=False):
+            with st.form("add_new_driver_form", clear_on_submit=True):
+                ad1, ad2, ad3 = st.columns(3)
+                with ad1:
+                    new_name = st.text_input("Driver Name *")
+                    new_phone = st.text_input("Phone Number")
+                with ad2:
+                    new_tid = st.text_input("Transporter ID")
+                    new_role = st.selectbox(
+                        "Role",
+                        options=[
+                            "Driver Associate",
+                            "Step Van Driver",
+                            "Sweeper",
+                            "Dispatcher",
+                            "Operations Manager",
+                        ],
+                    )
+                with ad3:
+                    new_status = st.selectbox(
+                        "Status",
+                        options=["ACTIVE", "STANDBY", "LEAVE", "INACTIVE"],
+                    )
+                    new_pref = st.selectbox(
+                        "Schedule Preference",
+                        options=["Any", "Front Half", "Back Half"],
+                    )
+
+                ad4, ad5 = st.columns(2)
+                with ad4:
+                    new_hire_date = st.date_input("Hire Date", value=today)
+                with ad5:
+                    new_discord_id = st.text_input(
+                        "Discord ID (Optional)",
+                        placeholder="18-19 digit numeric Discord User ID",
+                    )
+
+                add_submit = st.form_submit_button(
+                    "➕ Add Driver to Directory",
+                    type="primary",
+                    use_container_width=True,
+                )
+
+                if add_submit:
+                    clean_name = new_name.strip()
+                    clean_tid = new_tid.strip()
+                    clean_discord = _clean_discord_id(new_discord_id)
+
+                    if not clean_name:
+                        st.error("Driver Name is required.")
+                    else:
+                        dup_tid = False
+                        if clean_tid and not drivers_df.empty and "Transporter ID" in drivers_df.columns:
+                            dup_tid = (
+                                drivers_df["Transporter ID"]
+                                .astype(str)
+                                .str.strip()
+                                .str.upper()
+                                == clean_tid.upper()
+                            ).any()
+
+                        dup_name = False
+                        if not drivers_df.empty and "Driver Name" in drivers_df.columns:
+                            dup_name = (
+                                drivers_df["Driver Name"].apply(_norm_driver_key)
+                                == _norm_driver_key(clean_name)
+                            ).any()
+
+                        if dup_tid:
+                            st.error(
+                                f"A driver with Transporter ID '{clean_tid}' already exists."
+                            )
+                        elif dup_name:
+                            st.error(
+                                f"A driver named '{clean_name}' already exists in the directory."
+                            )
+                        else:
+                            new_row = {
+                                "Driver Name": clean_name,
+                                "Transporter ID": clean_tid,
+                                "Phone Number": new_phone.strip(),
+                                "Status": new_status,
+                                "Role": new_role,
+                                "Hire Date": new_hire_date.strftime("%Y-%m-%d"),
+                                "Preferred Shifts": new_pref,
+                                "Overall Score": 100.0,
+                                "Standing": "Fantastic",
+                                "Discord_ID": clean_discord,
+                                "Scorecard_Thread_ID": "",
+                            }
+                            updated_drivers = pd.concat(
+                                [drivers_df, pd.DataFrame([new_row])],
+                                ignore_index=True,
+                            )
+                            updated_drivers = process_driver_data(updated_drivers)
+                            if safe_save_dataframe(updated_drivers, MASTER_DRIVERS_PATH):
+                                load_local_drivers.clear()
+                                st.session_state["drivers_df"] = updated_drivers
+                                log_dispatch_action(
+                                    f"Added new driver to directory: {clean_name}"
+                                    + (f" ({clean_tid})" if clean_tid else ""),
+                                    username=st.session_state.get("user_name"),
+                                )
+                                st.toast(
+                                    f"Added {clean_name} to Master Driver Directory!",
+                                    icon="✅",
+                                )
+                                st.rerun()
+                            else:
+                                st.error("Failed to save new driver to storage.")
 
         # -----------------------------------------------------
         # CORTEX ASSOCIATE ROSTER IMPORT & RECONCILIATION
@@ -689,6 +805,7 @@ def render_driver_directory_tab():
                         for col in edited_drivers.columns:
                             full_drivers.loc[m, col] = row[col]
 
+            full_drivers = process_driver_data(full_drivers)
             if safe_save_dataframe(full_drivers, MASTER_DRIVERS_PATH):
                 load_local_drivers.clear()
                 st.session_state["drivers_df"] = full_drivers
