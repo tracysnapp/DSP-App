@@ -4,6 +4,7 @@ import streamlit as st
 from engine import (
     DISCORD_WEBHOOK_URL,
     delete_driver_incident,
+    load_local_attendance_log,
     load_local_drivers,
     load_local_incidents_log,
     load_local_scorecards,
@@ -655,13 +656,20 @@ def render_scorecards_tab():
         # Private Weekly Scorecards Push (Private Threads in #my-scorecards)
         st.markdown("#### 🔒 Push Private Weekly Scorecards to Drivers (Threads)")
         st.caption(
-            "Sends each active driver's individual scorecard into their own private thread inside `#my-scorecards`. "
+            "Sends each active driver's individual coaching scorecard into their own private thread inside `#my-scorecards`. "
             "New threads are created automatically and saved to `master_drivers.xlsx`."
         )
 
         if not w_df.empty:
             with st.expander("Preview Sample Private Scorecard Message", expanded=False):
-                sample_msg = format_private_driver_scorecard_message(w_df.iloc[0], str(rec_week))
+                sample_att_df = load_local_attendance_log()
+                sample_inc_df = load_local_incidents_log()
+                sample_msg = format_private_driver_scorecard_message(
+                    w_df.iloc[0],
+                    str(rec_week),
+                    attendance_df=sample_att_df,
+                    incidents_df=sample_inc_df,
+                )
                 st.code(sample_msg, language="markdown")
 
         env_token = os.environ.get("DISCORD_BOT_TOKEN", "")
