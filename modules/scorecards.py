@@ -10,6 +10,7 @@ from engine import (
     SCORECARDS_PATH,
     get_local_now,
     load_dataframe_auto,
+    load_local_attendance_log,
     load_local_drivers,
     load_local_incidents_log,
     load_local_rescues_log,
@@ -739,14 +740,20 @@ def calculate_unified_scorecard(
     )
     summary["Unified_Composite_Score"] = summary["Unified_Composite_Score"].round(2)
 
+    # Preserve coaching penalty breakdowns in the master scorecard ledger
+    summary = summary.rename(
+        columns={
+            "cdf_penalty": "CDF_Penalty",
+            "conc_penalty": "Concessions_Penalty",
+            "rts_penalty": "RTS_Penalty",
+            "dvic_penalty": "DVIC_Penalty",
+            "incident_penalty": "Incident_Penalty",
+            "rescue_received_penalty": "Rescue_Penalty",
+        }
+    )
+
     drop_cols = [
         "match_key",
-        "cdf_penalty",
-        "conc_penalty",
-        "rts_penalty",
-        "dvic_penalty",
-        "incident_penalty",
-        "rescue_received_penalty",
         "rescue_performed_bonus",
         "Total_Raw_Penalty",
         "Volume_Exposure_Factor",
@@ -924,16 +931,14 @@ def _clean_discord_id(val) -> str:
     return s
 
 
-def format_private_driver_scorecard_message(row: pd.Series, week_str: str) -> str:
-    """Formats a private, driver-friendly weekly scorecard message for Discord."""
+def format_private_driver_scorecard_message(
+    row: pd.Series,
+    week_str: str,
+    attendance_df: pd.DataFrame = None,
+    incidents_df: pd.DataFrame = None,
+) -> str:
+    """Formats a private, coaching-focused weekly scorecard message for Discord."""
     driver_name = str(row.get("Driver Name", "Driver")).strip()
-    overall_score = float(pd.to_numeric(row.get("Overall Score", 0), errors="coerce") or 0.0)
-    composite_score = float(
-        pd.to_numeric(row.get("Unified_Composite_Score", overall_score), errors="coerce") or overall_score
-    )
-    quality_score = float(
-        pd.to_numeric(row.get("Granular_Quality_Score", 0), errors="coerce") or 0.0
-    )
     standing = str(row.get("Overall Standing", "N/A")).strip()
     pkgs = int(pd.to_numeric(row.get("Packages Delivered", 0), errors="coerce") or 0)
     fico = float(pd.to_numeric(row.get("FICO", 0), errors="coerce") or 0.0)
@@ -943,12 +948,10 @@ def format_private_driver_scorecard_message(row: pd.Series, week_str: str) -> st
 
     lines = [
         f"📊 **Weekly Scorecard — {week_str}**",
-        f"Hi **{driver_name}**, here is your private weekly performance summary:",
+        f"Hi **{driver_name}**, here is your private weekly performance & coaching summary:",
         "",
+        "**📈 Weekly Snapshot**",
         f"• **Overall Standing:** **{standing}**",
-        f"• **Amazon Overall Score:** **{overall_score:.2f}**",
-        f"• **JNA Composite DQI:** **{composite_score:.2f}**",
-        f"• **Granular Quality Score:** **{quality_score:.2f}**",
         f"• **Packages Delivered:** **{pkgs:,}**",
     ]
     if fico > 0:
@@ -956,12 +959,111 @@ def format_private_driver_scorecard_message(row: pd.Series, week_str: str) -> st
     if pod_str and pod_str.lower() not in ["nan", "none", ""]:
         lines.append(f"• **POD %:** **{pod_str}**")
     if rescues_perf > 0 or times_rescued > 0:
-        lines.append(f"• **Rescues Performed:** **{rescues_perf}** | **Times Rescued:** **{times_rescued}**")
+        lines.append(
+            f"• **Rescues Performed:** **{rescues_perf}** | **Times Rescued:** **{times_rescued}**"
+        )
+
+    # ---------------------------------------------------------
+    # COACHING BREAKDOWN (ITEMS THAT COUNTED AGAINST YOU)
+    # ---------------------------------------------------------
+    coaching_items = []
+
+    cdf_pen = float(pd.to_numeric(row.get("CDF_Penalty", 0), errors="coerce") or 0.0)
+    if cdf_pen > 0:
+        coaching_items.append(
+            f"• **Customer Delivery Feedback (CDF):** Negative feedback recorded (-{cdf_pen:.0f} pts)"
+        )
+
+    conc_pen = float(pd.to_numeric(row.get("Concessions_Penalty", 0), errors="coerce") or 0.0)
+    if conc_pen > 0:
+        coaching_items.append(
+            f"• **Delivery Concessions / DNRs:** Concession(s) recorded (-{conc_pen:.0f} pts)"
+        )
+
+    rts_pen = float(pd.to_numeric(row.get("RTS_Penalty", 0), errors="coerce") or 0.0)
+    if rts_pen > 0:
+        coaching_items.append(
+            f"• **RTS Compliance:** Improper RTS attempt / missing contact (-{rts_pen:.0f} pts)"
+        )
+
+    dvic_pen = float(pd.to_numeric(row.get("DVIC_Penalty", 0), errors="coerce") or 0.0)
+    if dvic_pen > 0:
+        rushed_cnt = int(round(dvic_pen / 5.0))
+        coaching_items.append(
+            f"• **DVIC Pre-Trip Inspections:** {rushed_cnt} rushed inspection(s) under 90s (-{dvic_pen:.0f} pts)"
+        )
+
+    if times_rescued > 0:
+        coaching_items.append(
+            f"• **Rescues Received:** Rescued **{times_rescued}** time(s) for pace / behind on route"
+        )
+
+    # Resolve Amazon Sun-Sat week window for live Attendance & Incident lookups
+    _, _, w_start, w_end = _amazon_week_to_month_info(week_str)
+
+    # Attendance Infractions (for this Amazon week)
+    if (
+        attendance_df is not None
+        and not attendance_df.empty
+        and "Driver Name" in attendance_df.columns
+        and w_start
+        and w_end
+    ):
+        att_names = list(attendance_df["Driver Name"].dropna().unique())
+        matched_att = find_best_driver_match(driver_name, att_names, threshold=0.82)
+        if matched_att:
+            d_att = attendance_df[attendance_df["Driver Name"] == matched_att].copy()
+            d_att["_dt"] = pd.to_datetime(d_att.get("Date"), errors="coerce").dt.date
+            wk_att = d_att[(d_att["_dt"] >= w_start) & (d_att["_dt"] <= w_end)]
+            if not wk_att.empty:
+                att_lines = []
+                for _, a_row in wk_att.iterrows():
+                    dt_lbl = str(a_row.get("Date", "")).strip()
+                    inf_type = str(a_row.get("Infraction Type", "Attendance")).strip()
+                    notes = str(a_row.get("Notes", "")).strip()
+                    extra = f" — {notes}" if notes and notes.lower() != "nan" else ""
+                    att_lines.append(f"  - *{dt_lbl}: {inf_type}{extra}*")
+                coaching_items.append(
+                    f"• **Attendance ({len(wk_att)}):**\n" + "\n".join(att_lines)
+                )
+
+    # Safety / Behavior Incidents (for this Amazon week)
+    if (
+        incidents_df is not None
+        and not incidents_df.empty
+        and "Driver Name" in incidents_df.columns
+        and w_start
+        and w_end
+    ):
+        inc_names = list(incidents_df["Driver Name"].dropna().unique())
+        matched_inc = find_best_driver_match(driver_name, inc_names, threshold=0.82)
+        if matched_inc:
+            d_inc = incidents_df[incidents_df["Driver Name"] == matched_inc].copy()
+            d_inc["_dt"] = pd.to_datetime(d_inc.get("Date"), errors="coerce").dt.date
+            wk_inc = d_inc[(d_inc["_dt"] >= w_start) & (d_inc["_dt"] <= w_end)]
+            if not wk_inc.empty:
+                inc_lines = []
+                for _, i_row in wk_inc.iterrows():
+                    dt_lbl = str(i_row.get("Date", "")).strip()
+                    cat = str(i_row.get("Category", "Incident")).strip()
+                    detail = str(i_row.get("Infraction / Detail", "")).strip()
+                    extra = f" — {detail}" if detail and detail.lower() != "nan" else ""
+                    inc_lines.append(f"  - *{dt_lbl}: {cat}{extra}*")
+                coaching_items.append(
+                    f"• **Incidents Logged ({len(wk_inc)}):**\n" + "\n".join(inc_lines)
+                )
+
+    lines.append("")
+    lines.append("**🎯 Coaching Breakdown — Items That Counted Against You**")
+    if coaching_items:
+        lines.extend(coaching_items)
+    else:
+        lines.append("• 🎉 **Clean week!** Nothing counted against your score—keep up the great work!")
 
     elig = bool(row.get("Recognition_Eligible", True))
     reason = str(row.get("Ineligibility_Reason", "")).strip()
     if not elig and reason and reason.lower() != "eligible":
-        lines.append(f"• **Recognition Status:** ⚠️ {reason}")
+        lines.append(f"\n⚠️ **Recognition Status:** {reason}")
 
     lines.append("")
     lines.append("_Reply here if you have any questions about your scorecard!_")
@@ -1017,8 +1119,9 @@ def push_weekly_scorecards_to_discord(
     progress_callback=None,
 ) -> dict:
     """
-    Pushes individual weekly scorecards into each active driver's private Discord thread.
-    Automatically creates threads and saves new Scorecard_Thread_ID values to master_drivers.xlsx.
+    Pushes individual coaching-focused weekly scorecards into each active driver's
+    private Discord thread. Automatically creates threads and saves new
+    Scorecard_Thread_ID values to master_drivers.xlsx.
     """
     token = (bot_token or os.environ.get("DISCORD_BOT_TOKEN", "")).strip()
     chan_id = (channel_id or os.environ.get("SCORECARDS_CHANNEL_ID", "")).strip()
@@ -1052,6 +1155,10 @@ def push_weekly_scorecards_to_discord(
         else:
             roster[col] = roster[col].apply(_clean_discord_id)
 
+    # Load live logs once so every driver gets their exact attendance/incident breakdown
+    attendance_df = load_local_attendance_log()
+    incidents_df = load_local_incidents_log()
+
     roster_names = roster["Driver Name"].astype(str).str.strip().tolist()
     sent_count = 0
     created_threads = 0
@@ -1082,7 +1189,12 @@ def push_weekly_scorecards_to_discord(
             continue
 
         thread_id = _clean_discord_id(d_row.get("Scorecard_Thread_ID", ""))
-        msg_text = format_private_driver_scorecard_message(s_row, week_str)
+        msg_text = format_private_driver_scorecard_message(
+            s_row,
+            week_str,
+            attendance_df=attendance_df,
+            incidents_df=incidents_df,
+        )
 
         try:
             if not thread_id:
