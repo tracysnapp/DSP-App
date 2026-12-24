@@ -1,4 +1,5 @@
 import datetime
+import json
 import os
 import re
 import time
@@ -83,11 +84,6 @@ def _filter_penalized_rescues(matched_rescues_df):
 
 
 def _amazon_week_to_month_info(week_str):
-    """
-    Maps an Amazon week string (e.g. '2026-W48', '2026_W48', 'W48') to a calendar month
-    using the Wednesday (majority-days rule) of that Sun-Sat Amazon week.
-    Returns (month_key 'YYYY-MM', month_label 'Month YYYY', week_start_date, week_end_date).
-    """
     raw = str(week_str).strip()
     m = re.search(r"(\d{4})[-_\s]*W?(\d{1,2})", raw, flags=re.IGNORECASE)
     if m:
@@ -117,9 +113,6 @@ def _amazon_week_to_month_info(week_str):
 
 
 def get_available_scorecard_months(master_scorecards_df):
-    """
-    Returns a list of (month_key 'YYYY-MM', month_label 'December 2026') tuples sorted newest first.
-    """
     if (
         master_scorecards_df is None
         or master_scorecards_df.empty
@@ -143,10 +136,6 @@ def get_monthly_leaderboard(
     active_drivers_only=True,
     drivers_df=None,
 ):
-    """
-    Computes volume-weighted monthly DQI standings and Driver of the Month eligibility
-    for a selected 'YYYY-MM' month.
-    """
     cols_order = [
         "Monthly Rank",
         "Driver Name",
@@ -271,7 +260,6 @@ def get_monthly_leaderboard(
                         ]
                     performed_cnt = len(p_match)
 
-        # Monthly DOTM Eligibility check against Incidents Log
         elig_status = "✅ Eligible"
         if (
             incidents_df is not None
@@ -356,7 +344,6 @@ def get_driver_historical_trend(master_scorecards_df, driver_name):
         return pd.DataFrame(), {}, pd.DataFrame()
 
     df = master_scorecards_df.copy()
-
     all_drivers = list(df["Driver Name"].dropna().unique())
     matched_name = find_best_driver_match(driver_name, all_drivers, threshold=0.82)
 
@@ -364,7 +351,6 @@ def get_driver_historical_trend(master_scorecards_df, driver_name):
         return pd.DataFrame(), {}, pd.DataFrame()
 
     driver_df = df[df["Driver Name"] == matched_name].copy()
-
     score_col = "Unified_Composite_Score" if "Unified_Composite_Score" in driver_df.columns else "Overall Score"
 
     driver_df[score_col] = pd.to_numeric(
@@ -434,7 +420,6 @@ def calculate_unified_scorecard(
                 file_item.seek(0)
                 return pd.read_excel(file_item)
 
-    # 1. Primary Overview Scorecard
     overview_df = load_df(overview_file)
     overview_df.columns = [str(c).strip() for c in overview_df.columns]
 
@@ -511,7 +496,6 @@ def calculate_unified_scorecard(
 
     primary_keys = set(summary["match_key"].unique())
 
-    # 2. Customer Delivery Feedback (CDF) Negative Log
     cdf_df = load_df(cdf_file)
     if cdf_df is not None and not cdf_df.empty:
         cdf_df.columns = [str(c).strip() for c in cdf_df.columns]
@@ -532,7 +516,6 @@ def calculate_unified_scorecard(
                 summary.loc[summary["match_key"] == matched_key, "cdf_penalty"] += float(p)
                 summary.loc[summary["match_key"] == matched_key, "CDF_Count"] += int(len(group))
 
-    # 3. Delivery Concessions / DNRs
     conc_df = load_df(concessions_file)
     if conc_df is not None and not conc_df.empty:
         conc_df.columns = [str(c).strip() for c in conc_df.columns]
@@ -553,7 +536,6 @@ def calculate_unified_scorecard(
                 summary.loc[summary["match_key"] == matched_key, "conc_penalty"] += float(p)
                 summary.loc[summary["match_key"] == matched_key, "Concessions_Count"] += int(len(group))
 
-    # 4. Quality RTS File
     rts_df = load_df(rts_file)
     if rts_df is not None and not rts_df.empty:
         rts_df.columns = [str(c).strip() for c in rts_df.columns]
@@ -600,7 +582,6 @@ def calculate_unified_scorecard(
                 summary.loc[summary["match_key"] == matched_key, "rts_penalty"] += float(group["pts"].sum())
                 summary.loc[summary["match_key"] == matched_key, "RTS_Count"] += int((group["pts"] > 0).sum())
 
-    # 5. DVIC Pre-Trip Inspection Audit Log
     dvic_df = load_df(dvic_file)
     if dvic_df is not None and not dvic_df.empty:
         dvic_df.columns = [str(c).strip() for c in dvic_df.columns]
@@ -625,7 +606,6 @@ def calculate_unified_scorecard(
                     summary.loc[summary["match_key"] == matched_key, "dvic_penalty"] += float(rushed_count * 5.0)
                     summary.loc[summary["match_key"] == matched_key, "DVIC_Count"] += rushed_count
 
-    # 6. Master Incidents Log Integration & Recognition Ineligibility Rules
     incidents_df = load_local_incidents_log()
     summary["Recognition_Eligible"] = True
     summary["Ineligibility_Reason"] = "Eligible"
@@ -689,7 +669,6 @@ def calculate_unified_scorecard(
                     summary.loc[idx, "Recognition_Eligible"] = False
                     summary.loc[idx, "Ineligibility_Reason"] = reason
 
-    # 7. Rescues Log Integration (Times Rescued vs Rescues Performed)
     rescues_df = load_local_rescues_log()
     if rescues_df is not None and not rescues_df.empty:
         for idx, row in summary.iterrows():
@@ -721,7 +700,6 @@ def calculate_unified_scorecard(
                     summary.loc[idx, "Rescues Performed"] = performed_count
                     summary.loc[idx, "rescue_performed_bonus"] = float(performed_count * 5.0)
 
-    # VOLUME EXPOSURE LOAD NORMALIZATION & COMPOSITE SCORING
     summary["Total_Raw_Penalty"] = (
         summary["cdf_penalty"]
         + summary["conc_penalty"]
@@ -748,7 +726,6 @@ def calculate_unified_scorecard(
     )
     summary["Unified_Composite_Score"] = summary["Unified_Composite_Score"].round(2)
 
-    # Preserve coaching penalty breakdowns and counts in the master scorecard ledger
     summary = summary.rename(
         columns={
             "cdf_penalty": "CDF_Penalty",
@@ -928,13 +905,18 @@ def get_all_time_leaderboard(
 # ---------------------------------------------------------
 # DISCORD PRIVATE THREAD SCORECARD PUSH HELPERS
 # ---------------------------------------------------------
+CHECKPOINT_PATH = os.path.join(
+    os.path.dirname(MASTER_DRIVERS_PATH) or ".",
+    "discord_scorecard_checkpoint.json",
+)
+
+
 def _clean_discord_id(val) -> str:
     if pd.isna(val):
         return ""
     s = str(val).strip()
     if s.lower() in ["", "nan", "none", "null", "<na>"]:
         return ""
-    # Handle float / scientific notation (e.g., '1.5857472247201836e+18' or '12345.0')
     try:
         if "e" in s.lower() or "." in s:
             s = str(int(float(s)))
@@ -945,8 +927,29 @@ def _clean_discord_id(val) -> str:
     return re.sub(r"\D", "", s)
 
 
+def _load_push_checkpoint() -> dict:
+    try:
+        if os.path.exists(CHECKPOINT_PATH):
+            with open(CHECKPOINT_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+    except Exception:
+        pass
+    return {"threads": {}, "sent": {}}
+
+
+def _save_push_checkpoint(data: dict):
+    try:
+        tmp_path = f"{CHECKPOINT_PATH}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp_path, CHECKPOINT_PATH)
+    except Exception:
+        pass
+
+
 def _save_roster_preserving_discord_ids(roster_df: pd.DataFrame):
-    """Forces Discord ID columns to clean strings before persisting to master_drivers.xlsx."""
     for col in ["Discord_ID", "Scorecard_Thread_ID"]:
         if col in roster_df.columns:
             roster_df[col] = roster_df[col].apply(_clean_discord_id).astype(str)
@@ -963,7 +966,6 @@ def format_private_driver_scorecard_message(
     attendance_df: pd.DataFrame = None,
     incidents_df: pd.DataFrame = None,
 ) -> str:
-    """Formats a private, coaching-focused weekly scorecard message for Discord."""
     driver_name = str(row.get("Driver Name", "Driver")).strip()
     standing = str(row.get("Overall Standing", "N/A")).strip()
     pkgs = int(pd.to_numeric(row.get("Packages Delivered", 0), errors="coerce") or 0)
@@ -989,9 +991,6 @@ def format_private_driver_scorecard_message(
             f"• **Rescues Performed:** **{rescues_perf}** | **Times Rescued:** **{times_rescued}**"
         )
 
-    # ---------------------------------------------------------
-    # COACHING BREAKDOWN (ITEMS THAT COUNTED AGAINST YOU)
-    # ---------------------------------------------------------
     coaching_items = []
 
     cdf_pen = float(pd.to_numeric(row.get("CDF_Penalty", 0), errors="coerce") or 0.0)
@@ -1032,10 +1031,8 @@ def format_private_driver_scorecard_message(
             f"• **Rescues Received:** Rescued **{times_rescued}** {lbl} (pace / behind on route)"
         )
 
-    # Resolve Amazon Sun-Sat week window for live Attendance & Incident lookups
     _, _, w_start, w_end = _amazon_week_to_month_info(week_str)
 
-    # Attendance Infractions (for this Amazon week)
     if (
         attendance_df is not None
         and not attendance_df.empty
@@ -1061,7 +1058,6 @@ def format_private_driver_scorecard_message(
                     f"• **Attendance ({len(wk_att)}):**\n" + "\n".join(att_lines)
                 )
 
-    # Safety / Behavior Incidents (for this Amazon week)
     if (
         incidents_df is not None
         and not incidents_df.empty
@@ -1103,7 +1099,6 @@ def format_private_driver_scorecard_message(
 
 
 def _discord_request_with_retry(method: str, url: str, headers: dict, json_payload=None, max_retries=3):
-    """Performs a Discord REST API request with automatic retry on HTTP 429 rate limits."""
     for attempt in range(max_retries):
         if method.upper() == "POST":
             res = requests.post(url, headers=headers, json=json_payload, timeout=15)
@@ -1130,7 +1125,6 @@ def create_private_scorecard_thread(
     driver_name: str,
     discord_user_id: str,
 ) -> str:
-    """Creates a private thread in #my-scorecards and adds the driver to it."""
     headers = {
         "Authorization": f"Bot {bot_token}",
         "Content-Type": "application/json",
@@ -1138,9 +1132,9 @@ def create_private_scorecard_thread(
     url = f"https://discord.com/api/v10/channels/{channel_id}/threads"
     payload = {
         "name": f"{driver_name} - Scorecards"[:95],
-        "type": 12,  # GUILD_PRIVATE_THREAD
+        "type": 12,
         "invitable": False,
-        "auto_archive_duration": 10080,  # 7 days
+        "auto_archive_duration": 10080,
     }
     res = _discord_request_with_retry("POST", url, headers=headers, json_payload=payload)
     thread_id = str(res.json()["id"])
@@ -1152,7 +1146,6 @@ def create_private_scorecard_thread(
 
 
 def post_scorecard_to_thread(bot_token: str, thread_id: str, message_text: str):
-    """Posts a formatted weekly scorecard message to the driver's private thread."""
     headers = {
         "Authorization": f"Bot {bot_token}",
         "Content-Type": "application/json",
@@ -1170,10 +1163,9 @@ def push_weekly_scorecards_to_discord(
     progress_callback=None,
 ) -> dict:
     """
-    Pushes individual coaching-focused weekly scorecards into each active driver's
-    private Discord thread. Persists new Scorecard_Thread_ID and
-    Last_Scorecard_Week_Sent values immediately after each driver so an
-    interrupted run can safely resume without duplicate threads or messages.
+    Fast, timeout-safe Discord push using a lightweight JSON checkpoint.
+    Saves master_drivers.xlsx once at the end (in a finally block) instead of
+    rewriting the full workbook on every driver.
     """
     token = (bot_token or os.environ.get("DISCORD_BOT_TOKEN", "")).strip()
     chan_id = (channel_id or os.environ.get("SCORECARDS_CHANNEL_ID", "")).strip()
@@ -1214,7 +1206,18 @@ def push_weekly_scorecards_to_discord(
             roster["Last_Scorecard_Week_Sent"].fillna("").astype(str).str.strip()
         )
 
-    # Load live logs once so every driver gets their exact attendance/incident breakdown
+    checkpoint = _load_push_checkpoint()
+    cp_threads = checkpoint.setdefault("threads", {})
+    cp_sent = checkpoint.setdefault("sent", {})
+    target_week = str(week_str).strip()
+    sent_for_week = set(cp_sent.get(target_week, []))
+
+    # Apply any previously checkpointed thread IDs that didn't make it to Excel
+    for idx, row in roster.iterrows():
+        d_name = str(row.get("Driver Name", "")).strip()
+        if not _clean_discord_id(row.get("Scorecard_Thread_ID", "")) and d_name in cp_threads:
+            roster.loc[idx, "Scorecard_Thread_ID"] = _clean_discord_id(cp_threads[d_name])
+
     attendance_df = load_local_attendance_log()
     incidents_df = load_local_incidents_log()
 
@@ -1224,68 +1227,73 @@ def push_weekly_scorecards_to_discord(
     skipped_no_id = []
     failed = []
     roster_dirty = False
-    target_week = str(week_str).strip()
 
     total = len(week_df)
-    for step, (_, s_row) in enumerate(week_df.iterrows(), start=1):
-        sc_driver_name = str(s_row.get("Driver Name", "")).strip()
-        if progress_callback:
-            progress_callback(step, total, sc_driver_name)
+    try:
+        for step, (_, s_row) in enumerate(week_df.iterrows(), start=1):
+            sc_driver_name = str(s_row.get("Driver Name", "")).strip()
+            if progress_callback:
+                progress_callback(step, total, sc_driver_name)
 
-        matched_name = find_best_driver_match(sc_driver_name, roster_names, threshold=0.82)
-        if not matched_name:
-            skipped_no_id.append(f"{sc_driver_name} (not in roster)")
-            continue
+            matched_name = find_best_driver_match(sc_driver_name, roster_names, threshold=0.82)
+            if not matched_name:
+                skipped_no_id.append(f"{sc_driver_name} (not in roster)")
+                continue
 
-        match_mask = roster["Driver Name"].astype(str).str.strip() == matched_name
-        d_row = roster[match_mask].iloc[0]
+            match_mask = roster["Driver Name"].astype(str).str.strip() == matched_name
+            d_row = roster[match_mask].iloc[0]
 
-        if str(d_row.get("Status", "")).strip().upper() == "INACTIVE":
-            continue
+            if str(d_row.get("Status", "")).strip().upper() == "INACTIVE":
+                continue
 
-        # Skip drivers who already received this week's scorecard (safe auto-resume)
-        last_sent = str(d_row.get("Last_Scorecard_Week_Sent", "")).strip()
-        if last_sent == target_week:
-            continue
+            # Auto-resume check against BOTH Excel and fast JSON checkpoint
+            last_sent = str(d_row.get("Last_Scorecard_Week_Sent", "")).strip()
+            if last_sent == target_week or matched_name in sent_for_week:
+                continue
 
-        discord_id = _clean_discord_id(d_row.get("Discord_ID", ""))
-        if not discord_id:
-            skipped_no_id.append(matched_name)
-            continue
+            discord_id = _clean_discord_id(d_row.get("Discord_ID", ""))
+            if not discord_id:
+                skipped_no_id.append(matched_name)
+                continue
 
-        thread_id = _clean_discord_id(d_row.get("Scorecard_Thread_ID", ""))
-        msg_text = format_private_driver_scorecard_message(
-            s_row,
-            week_str,
-            attendance_df=attendance_df,
-            incidents_df=incidents_df,
-        )
+            thread_id = _clean_discord_id(d_row.get("Scorecard_Thread_ID", "")) or _clean_discord_id(
+                cp_threads.get(matched_name, "")
+            )
+            msg_text = format_private_driver_scorecard_message(
+                s_row,
+                week_str,
+                attendance_df=attendance_df,
+                incidents_df=incidents_df,
+            )
 
-        try:
-            if not thread_id:
-                thread_id = create_private_scorecard_thread(
-                    bot_token=token,
-                    channel_id=chan_id,
-                    driver_name=matched_name,
-                    discord_user_id=discord_id,
-                )
-                roster.loc[match_mask, "Scorecard_Thread_ID"] = str(thread_id)
-                created_threads += 1
+            try:
+                if not thread_id:
+                    thread_id = create_private_scorecard_thread(
+                        bot_token=token,
+                        channel_id=chan_id,
+                        driver_name=matched_name,
+                        discord_user_id=discord_id,
+                    )
+                    roster.loc[match_mask, "Scorecard_Thread_ID"] = str(thread_id)
+                    cp_threads[matched_name] = str(thread_id)
+                    created_threads += 1
+                    roster_dirty = True
+                    _save_push_checkpoint(checkpoint)
+
+                post_scorecard_to_thread(bot_token=token, thread_id=thread_id, message_text=msg_text)
+                roster.loc[match_mask, "Last_Scorecard_Week_Sent"] = target_week
+                sent_for_week.add(matched_name)
+                cp_sent[target_week] = sorted(sent_for_week)
                 roster_dirty = True
-                # Persist immediately so a refresh/timeout never loses a newly created thread ID
-                _save_roster_preserving_discord_ids(roster)
-
-            post_scorecard_to_thread(bot_token=token, thread_id=thread_id, message_text=msg_text)
-            roster.loc[match_mask, "Last_Scorecard_Week_Sent"] = target_week
-            roster_dirty = True
+                _save_push_checkpoint(checkpoint)
+                sent_count += 1
+                time.sleep(0.25)
+            except Exception as e:
+                failed.append(f"{matched_name}: {e}")
+    finally:
+        if roster_dirty:
             _save_roster_preserving_discord_ids(roster)
-            sent_count += 1
-            time.sleep(0.35)  # Faster while still staying within Discord rate limits
-        except Exception as e:
-            failed.append(f"{matched_name}: {e}")
-
-    if roster_dirty:
-        load_local_drivers.clear()
+            load_local_drivers.clear()
 
     return {
         "ok": True,
