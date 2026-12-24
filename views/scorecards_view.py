@@ -1,8 +1,10 @@
+import os
 import pandas as pd
 import streamlit as st
 from engine import (
     DISCORD_WEBHOOK_URL,
     delete_driver_incident,
+    load_local_drivers,
     load_local_incidents_log,
     load_local_scorecards,
     log_dispatch_action,
@@ -13,10 +15,12 @@ from modules.schedule import generate_discord_top_drivers, send_discord_webhook
 from modules.scorecards import (
     append_to_master_scorecards_ledger,
     calculate_unified_scorecard,
+    format_private_driver_scorecard_message,
     get_all_time_leaderboard,
     get_available_scorecard_months,
     get_driver_historical_trend,
     get_monthly_leaderboard,
+    push_weekly_scorecards_to_discord,
 )
 
 INCIDENT_SEVERITIES = [
@@ -606,11 +610,11 @@ def render_scorecards_tab():
                     st.rerun()
 
     # ---------------------------------------------------------
-    # 7. DISCORD RECOGNITION ANNOUNCEMENT
+    # 7. DISCORD RECOGNITION & PRIVATE SCORECARD PUSH
     # ---------------------------------------------------------
     elif sub_nav == "📣 Discord Recognition":
         if master_sc_df is None or master_sc_df.empty or "Week" not in master_sc_df.columns:
-            st.info("Upload a weekly scorecard first to generate Top Driver announcements.")
+            st.info("Upload a weekly scorecard first to generate Top Driver announcements or push private scorecards.")
             return
 
         weeks = sorted(master_sc_df["Week"].dropna().unique().tolist(), reverse=True)
@@ -623,13 +627,17 @@ def render_scorecards_tab():
             )
 
         w_df = master_sc_df[master_sc_df["Week"] == rec_week].copy()
-        if "Recognition_Eligible" in w_df.columns:
-            w_df = w_df[w_df["Recognition_Eligible"].fillna(True).astype(bool)]
+
+        # Public Top Drivers Announcement
+        st.markdown("#### 🏆 Public Top Drivers Announcement")
+        w_rec_df = w_df.copy()
+        if "Recognition_Eligible" in w_rec_df.columns:
+            w_rec_df = w_rec_df[w_rec_df["Recognition_Eligible"].fillna(True).astype(bool)]
 
         msg_preview = generate_discord_top_drivers(
-            w_df, week_str=str(rec_week), min_pkg_threshold=min_rec_pkgs
+            w_rec_df, week_str=str(rec_week), min_pkg_threshold=min_rec_pkgs
         )
-        edited_msg = st.text_area("Discord Announcement Preview", value=msg_preview, height=260)
+        edited_msg = st.text_area("Discord Announcement Preview", value=msg_preview, height=240)
 
         default_wh = st.session_state.get("discord_1730_webhook_saved") or DISCORD_WEBHOOK_URL
         webhook_input = st.text_input(
@@ -641,3 +649,84 @@ def render_scorecards_tab():
                 st.toast(status_msg, icon="🏆")
             else:
                 st.error(status_msg)
+
+        st.markdown("---")
+
+        # Private Weekly Scorecards Push (Private Threads in #my-scorecards)
+        st.markdown("#### 🔒 Push Private Weekly Scorecards to Drivers (Threads)")
+        st.caption(
+            "Sends each active driver's individual scorecard into their own private thread inside `#my-scorecards`. "
+            "New threads are created automatically and saved to `master_drivers.xlsx`."
+        )
+
+        if not w_df.empty:
+            with st.expander("Preview Sample Private Scorecard Message", expanded=False):
+                sample_msg = format_private_driver_scorecard_message(w_df.iloc[0], str(rec_week))
+                st.code(sample_msg, language="markdown")
+
+        env_token = os.environ.get("DISCORD_BOT_TOKEN", "")
+        env_chan = os.environ.get("SCORECARDS_CHANNEL_ID", "")
+
+        bc1, bc2 = st.columns(2)
+        with bc1:
+            bot_token_input = st.text_input(
+                "Discord Bot Token",
+                value=env_token,
+                type="password",
+                help="Reads automatically from the DISCORD_BOT_TOKEN Cloud Run environment variable.",
+                key="sc_discord_bot_token",
+            )
+        with bc2:
+            channel_id_input = st.text_input(
+                "#my-scorecards Channel ID",
+                value=env_chan,
+                help="Reads automatically from the SCORECARDS_CHANNEL_ID Cloud Run environment variable.",
+                key="sc_discord_channel_id",
+            )
+
+        if st.button(
+            f"🔒 Push {rec_week} Private Scorecards to Discord",
+            type="primary",
+            use_container_width=True,
+            key="push_private_sc_discord_btn",
+        ):
+            drivers_df = st.session_state.get("drivers_df")
+            if drivers_df is None or drivers_df.empty:
+                drivers_df = load_local_drivers()
+                st.session_state["drivers_df"] = drivers_df
+
+            progress_bar = st.progress(0.0, text="Starting private scorecard push...")
+
+            def _update_prog(step, total, dname):
+                pct = step / max(total, 1)
+                progress_bar.progress(pct, text=f"Sending {step}/{total}: {dname}")
+
+            result = push_weekly_scorecards_to_discord(
+                week_df=w_df,
+                drivers_df=drivers_df,
+                week_str=str(rec_week),
+                bot_token=bot_token_input,
+                channel_id=channel_id_input,
+                progress_callback=_update_prog,
+            )
+            progress_bar.empty()
+
+            if not result["ok"]:
+                st.error(result["error"])
+            else:
+                st.session_state["drivers_df"] = result["updated_drivers_df"]
+                st.success(
+                    f"Sent **{result['sent']}** private scorecard(s) for **{rec_week}** "
+                    f"(created **{result['created_threads']}** new private thread(s))."
+                )
+                log_dispatch_action(
+                    f"Pushed {result['sent']} private weekly scorecards ({rec_week}) to Discord threads.",
+                    username=st.session_state.get("user_name"),
+                )
+                if result["skipped_no_id"]:
+                    with st.expander(f"Skipped {len(result['skipped_no_id'])} driver(s) missing Discord ID"):
+                        st.write(", ".join(result["skipped_no_id"]))
+                if result["failed"]:
+                    with st.expander(f"⚠️ {len(result['failed'])} error(s)"):
+                        for err in result["failed"]:
+                            st.error(err)
