@@ -68,7 +68,6 @@ def find_best_driver_match(target_key, available_keys, threshold=0.82):
 
 
 def _filter_penalized_rescues(matched_rescues_df):
-    """Returns rescues where the rescued driver should receive a -5 pt deduction."""
     if matched_rescues_df is None or matched_rescues_df.empty:
         return pd.DataFrame()
     if "Penalize Rescued" in matched_rescues_df.columns:
@@ -905,12 +904,6 @@ def get_all_time_leaderboard(
 # ---------------------------------------------------------
 # DISCORD PRIVATE THREAD SCORECARD PUSH HELPERS
 # ---------------------------------------------------------
-CHECKPOINT_PATH = os.path.join(
-    os.path.dirname(MASTER_DRIVERS_PATH) or ".",
-    "discord_scorecard_checkpoint.json",
-)
-
-
 def _clean_discord_id(val) -> str:
     if pd.isna(val):
         return ""
@@ -927,28 +920,6 @@ def _clean_discord_id(val) -> str:
     return re.sub(r"\D", "", s)
 
 
-def _load_push_checkpoint() -> dict:
-    try:
-        if os.path.exists(CHECKPOINT_PATH):
-            with open(CHECKPOINT_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    return data
-    except Exception:
-        pass
-    return {"threads": {}, "sent": {}}
-
-
-def _save_push_checkpoint(data: dict):
-    try:
-        tmp_path = f"{CHECKPOINT_PATH}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-        os.replace(tmp_path, CHECKPOINT_PATH)
-    except Exception:
-        pass
-
-
 def _save_roster_preserving_discord_ids(roster_df: pd.DataFrame):
     for col in ["Discord_ID", "Scorecard_Thread_ID"]:
         if col in roster_df.columns:
@@ -958,6 +929,102 @@ def _save_roster_preserving_discord_ids(roster_df: pd.DataFrame):
             roster_df["Last_Scorecard_Week_Sent"].fillna("").astype(str).str.strip()
         )
     safe_save_dataframe(roster_df, MASTER_DRIVERS_PATH)
+
+
+def _discord_request_with_retry(method: str, url: str, headers: dict, json_payload=None, max_retries=3):
+    for attempt in range(max_retries):
+        m = method.upper()
+        if m == "GET":
+            res = requests.get(url, headers=headers, timeout=15)
+        elif m == "POST":
+            res = requests.post(url, headers=headers, json=json_payload, timeout=15)
+        elif m == "PUT":
+            res = requests.put(url, headers=headers, timeout=15)
+        else:
+            raise ValueError(f"Unsupported HTTP method: {method}")
+
+        if res.status_code == 429 and attempt < max_retries - 1:
+            try:
+                retry_after = float(res.json().get("retry_after", 1.5))
+            except Exception:
+                retry_after = 1.5
+            # Cap single wait so one rate limit doesn't hang the whole browser session
+            time.sleep(min(retry_after + 0.25, 6.0))
+            continue
+
+        res.raise_for_status()
+        return res
+
+
+def _fetch_existing_scorecard_threads(bot_token: str, channel_id: str) -> dict:
+    """
+    Asks Discord directly for all existing active & archived private threads in
+    #my-scorecards. Returns {thread_name_lower: thread_id}.
+    Prevents duplicate threads even if master_drivers.xlsx wasn't saved yet.
+    """
+    headers = {"Authorization": f"Bot {bot_token}"}
+    thread_map = {}
+
+    # 1. Get guild_id from the channel
+    try:
+        chan_res = _discord_request_with_retry(
+            "GET",
+            f"https://discord.com/api/v10/channels/{channel_id}",
+            headers=headers,
+        )
+        guild_id = chan_res.json().get("guild_id")
+    except Exception:
+        guild_id = None
+
+    # 2. Fetch active threads in the guild and filter to this parent channel
+    if guild_id:
+        try:
+            act_res = _discord_request_with_retry(
+                "GET",
+                f"https://discord.com/api/v10/guilds/{guild_id}/threads/active",
+                headers=headers,
+            )
+            for t in act_res.json().get("threads", []):
+                if str(t.get("parent_id", "")) == str(channel_id):
+                    key = str(t.get("name", "")).strip().lower()
+                    if key and key not in thread_map:
+                        thread_map[key] = str(t["id"])
+        except Exception:
+            pass
+
+    # 3. Fetch archived private threads in this channel
+    try:
+        arch_res = _discord_request_with_retry(
+            "GET",
+            f"https://discord.com/api/v10/channels/{channel_id}/threads/archived/private?limit=100",
+            headers=headers,
+        )
+        for t in arch_res.json().get("threads", []):
+            key = str(t.get("name", "")).strip().lower()
+            if key and key not in thread_map:
+                thread_map[key] = str(t["id"])
+    except Exception:
+        pass
+
+    return thread_map
+
+
+def _thread_already_has_week(bot_token: str, thread_id: str, week_str: str) -> bool:
+    """Checks the latest 3 messages in the thread to avoid duplicate weekly posts."""
+    headers = {"Authorization": f"Bot {bot_token}"}
+    marker = f"Weekly Scorecard — {str(week_str).strip()}"
+    try:
+        res = _discord_request_with_retry(
+            "GET",
+            f"https://discord.com/api/v10/channels/{thread_id}/messages?limit=3",
+            headers=headers,
+        )
+        for msg in res.json():
+            if marker in str(msg.get("content", "")):
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def format_private_driver_scorecard_message(
@@ -1098,27 +1165,6 @@ def format_private_driver_scorecard_message(
     return "\n".join(lines)
 
 
-def _discord_request_with_retry(method: str, url: str, headers: dict, json_payload=None, max_retries=3):
-    for attempt in range(max_retries):
-        if method.upper() == "POST":
-            res = requests.post(url, headers=headers, json=json_payload, timeout=15)
-        elif method.upper() == "PUT":
-            res = requests.put(url, headers=headers, timeout=15)
-        else:
-            raise ValueError(f"Unsupported HTTP method: {method}")
-
-        if res.status_code == 429 and attempt < max_retries - 1:
-            try:
-                retry_after = float(res.json().get("retry_after", 1.5))
-            except Exception:
-                retry_after = 1.5
-            time.sleep(min(retry_after + 0.25, 10.0))
-            continue
-
-        res.raise_for_status()
-        return res
-
-
 def create_private_scorecard_thread(
     bot_token: str,
     channel_id: str,
@@ -1161,11 +1207,16 @@ def push_weekly_scorecards_to_discord(
     bot_token: str = None,
     channel_id: str = None,
     progress_callback=None,
+    batch_limit: int = 30,
 ) -> dict:
     """
-    Fast, timeout-safe Discord push using a lightweight JSON checkpoint.
-    Saves master_drivers.xlsx once at the end (in a finally block) instead of
-    rewriting the full workbook on every driver.
+    Discord-authoritative push:
+    1. Fetches all existing active/archived private threads from Discord first so
+       it NEVER creates duplicate threads.
+    2. Checks each thread's latest messages before posting so it NEVER sends
+       duplicate scorecards for the same week.
+    3. Sends at most `batch_limit` new messages per click (default 30) so Cloud
+       Run never times out mid-loop. Click again to finish the next batch.
     """
     token = (bot_token or os.environ.get("DISCORD_BOT_TOKEN", "")).strip()
     chan_id = (channel_id or os.environ.get("SCORECARDS_CHANNEL_ID", "")).strip()
@@ -1206,18 +1257,7 @@ def push_weekly_scorecards_to_discord(
             roster["Last_Scorecard_Week_Sent"].fillna("").astype(str).str.strip()
         )
 
-    checkpoint = _load_push_checkpoint()
-    cp_threads = checkpoint.setdefault("threads", {})
-    cp_sent = checkpoint.setdefault("sent", {})
-    target_week = str(week_str).strip()
-    sent_for_week = set(cp_sent.get(target_week, []))
-
-    # Apply any previously checkpointed thread IDs that didn't make it to Excel
-    for idx, row in roster.iterrows():
-        d_name = str(row.get("Driver Name", "")).strip()
-        if not _clean_discord_id(row.get("Scorecard_Thread_ID", "")) and d_name in cp_threads:
-            roster.loc[idx, "Scorecard_Thread_ID"] = _clean_discord_id(cp_threads[d_name])
-
+    existing_threads = _fetch_existing_scorecard_threads(token, chan_id)
     attendance_df = load_local_attendance_log()
     incidents_df = load_local_incidents_log()
 
@@ -1227,6 +1267,7 @@ def push_weekly_scorecards_to_discord(
     skipped_no_id = []
     failed = []
     roster_dirty = False
+    target_week = str(week_str).strip()
 
     total = len(week_df)
     try:
@@ -1246,19 +1287,30 @@ def push_weekly_scorecards_to_discord(
             if str(d_row.get("Status", "")).strip().upper() == "INACTIVE":
                 continue
 
-            # Auto-resume check against BOTH Excel and fast JSON checkpoint
-            last_sent = str(d_row.get("Last_Scorecard_Week_Sent", "")).strip()
-            if last_sent == target_week or matched_name in sent_for_week:
-                continue
-
             discord_id = _clean_discord_id(d_row.get("Discord_ID", ""))
             if not discord_id:
                 skipped_no_id.append(matched_name)
                 continue
 
-            thread_id = _clean_discord_id(d_row.get("Scorecard_Thread_ID", "")) or _clean_discord_id(
-                cp_threads.get(matched_name, "")
-            )
+            # Resolve thread ID from Excel OR directly from Discord's existing threads
+            expected_thread_key = f"{matched_name} - Scorecards"[:95].strip().lower()
+            thread_id = _clean_discord_id(d_row.get("Scorecard_Thread_ID", ""))
+            if not thread_id and expected_thread_key in existing_threads:
+                thread_id = existing_threads[expected_thread_key]
+                roster.loc[match_mask, "Scorecard_Thread_ID"] = str(thread_id)
+                roster_dirty = True
+
+            # Skip if already marked sent in Excel OR already posted inside the Discord thread
+            if str(d_row.get("Last_Scorecard_Week_Sent", "")).strip() == target_week:
+                continue
+            if thread_id and _thread_already_has_week(token, thread_id, target_week):
+                roster.loc[match_mask, "Last_Scorecard_Week_Sent"] = target_week
+                roster_dirty = True
+                continue
+
+            if sent_count >= batch_limit:
+                break
+
             msg_text = format_private_driver_scorecard_message(
                 s_row,
                 week_str,
@@ -1275,19 +1327,15 @@ def push_weekly_scorecards_to_discord(
                         discord_user_id=discord_id,
                     )
                     roster.loc[match_mask, "Scorecard_Thread_ID"] = str(thread_id)
-                    cp_threads[matched_name] = str(thread_id)
+                    existing_threads[expected_thread_key] = str(thread_id)
                     created_threads += 1
                     roster_dirty = True
-                    _save_push_checkpoint(checkpoint)
 
                 post_scorecard_to_thread(bot_token=token, thread_id=thread_id, message_text=msg_text)
                 roster.loc[match_mask, "Last_Scorecard_Week_Sent"] = target_week
-                sent_for_week.add(matched_name)
-                cp_sent[target_week] = sorted(sent_for_week)
                 roster_dirty = True
-                _save_push_checkpoint(checkpoint)
                 sent_count += 1
-                time.sleep(0.25)
+                time.sleep(0.35)
             except Exception as e:
                 failed.append(f"{matched_name}: {e}")
     finally:
