@@ -1,4 +1,3 @@
-import datetime
 import pandas as pd
 import streamlit as st
 from engine import (
@@ -21,7 +20,6 @@ def render_rescues_tab():
 
     rescues_df = load_local_rescues_log()
 
-    # Top KPI Bar
     total_rescues = len(rescues_df) if rescues_df is not None else 0
     penalized_cnt = (
         int(rescues_df["Penalize Rescued"].fillna(False).astype(bool).sum())
@@ -53,7 +51,6 @@ def render_rescues_tab():
         active_only=True,
     )
 
-    # Log New Rescue Expander
     with st.expander("➕ Log New Rescue / Sweep", expanded=True):
         with st.form("log_rescue_form", clear_on_submit=True):
             c1, c2, c3 = st.columns(3)
@@ -120,7 +117,6 @@ def render_rescues_tab():
         st.info("No rescue records logged yet.")
         return
 
-    # Quick Search Filter
     search_q = st.text_input(
         "🔍 Filter Rescues by Driver, Reason, or Notes",
         placeholder="Type driver name or reason...",
@@ -137,7 +133,6 @@ def render_rescues_tab():
     display_df = display_df.iloc[::-1].reset_index(drop=True)
     st.dataframe(display_df, use_container_width=True, hide_index=True)
 
-    # Current Week Net Rescue Point Impact Summary
     with st.expander("📊 Current Week Net Rescue Point Impact (Last 7 Days)", expanded=False):
         temp_df = rescues_df.copy()
         temp_df["Parsed_Date"] = pd.to_datetime(temp_df["Date"], errors="coerce")
@@ -176,7 +171,6 @@ def render_rescues_tab():
             )
             st.dataframe(impact_summary_df, use_container_width=True, hide_index=True)
 
-    # Edit / Delete Selected Record
     with st.expander("✏️ Edit or Delete a Rescue Record", expanded=False):
         record_labels = [
             f"Row {idx} | {row.get('Date', '')} — {row.get('Rescuer Driver', '')} rescued {row.get('Rescued Driver', '')} ({row.get('Reason', '')})"
