@@ -1130,7 +1130,7 @@ def render_scheduler_tab():
                         bounce_history = get_driver_bounce_back_history(
                             target_date=target_date_obj,
                             attendance_log_df=att_df,
-                            live_roster_df=st.session_state.get("roster_df"),
+                            live_roster_df=st.session_state.get("current_roster"),
                         )
                         computed_df = _compute_1730_roster_plan(
                             week_sched_df=week_sched_df,
