@@ -33,7 +33,7 @@ from modules.roster import (
     update_closing_checklist_assignments,
 )
 from modules.utils import is_driver_in_directory
-from views.scheduler_view import get_current_amazon_week_info
+from modules.week_utils import get_current_amazon_week_info
 
 
 def format_van_with_recency_and_size(van_bumper, fleet_df, last_driven_map):
@@ -230,7 +230,6 @@ def _get_smart_backfill_options(
             results.append((lbl, name))
             seen_names.add(name.lower())
 
-    # Fallback to any remaining reserves from modules.roster
     day_name = get_local_now().strftime("%a")
     fallback_reserves = get_prioritized_reserve_drivers(
         roster_df, today_sch_df, drivers_df, day_of_week=day_name
@@ -305,9 +304,6 @@ def _render_scheduled_not_routed_alert(
             sched_choices = list(dict.fromkeys(unrouted_names + all_sched_names))
             att_choices = list(dict.fromkeys(unrouted_names + all_sched_names + dir_names))
 
-            # ---------------------------------------------------------
-            # A. UPDATE TODAY'S SCHEDULED SHIFT TYPE
-            # ---------------------------------------------------------
             today_col = _get_today_col_in_schedule(today_sch_df)
             if sched_choices and today_col:
                 st.markdown(f"##### 🔄 Change Today's Scheduled Shift Type ({today_date_label})")
@@ -385,9 +381,6 @@ def _render_scheduled_not_routed_alert(
                             )
                             st.rerun()
 
-            # ---------------------------------------------------------
-            # B. QUICK MORNING ATTENDANCE LOGGER
-            # ---------------------------------------------------------
             st.markdown("##### 🚨 Log Morning Call-Out / No-Call No-Show / Late")
             morning_status_options = [
                 "No-Call / No-Show",
@@ -426,7 +419,6 @@ def _render_scheduled_not_routed_alert(
                         use_container_width=True,
                         key="morning_att_submit_btn",
                     ):
-                        # Append directly to Master Driver Directory & Attendance record
                         if att_type != "VTO / Excused (Schedule Off Only)":
                             updated_att = save_driver_attendance(
                                 driver_name=att_driver,
@@ -436,7 +428,6 @@ def _render_scheduled_not_routed_alert(
                             )
                             st.session_state["attendance_log_df"] = updated_att
 
-                        # If Call-Out, NCNS, or VTO, flip today's schedule cell to Off
                         if any(k in att_type for k in ["No-Show", "Call-Out", "VTO"]):
                             curr_yr, curr_wk = get_current_amazon_week_info()
                             if today_col:
@@ -477,10 +468,7 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
     drivers_df = st.session_state.get("drivers_df")
     active_user = st.session_state.get("user_name", "Dispatcher")
 
-    # Load van recency map ONCE at the start of the tab render
     last_driven_map = get_van_last_driven_dict()
-
-    # Load current operating week's schedule for morning unrouted check & reserves
     today_sch_df, curr_week_key = _get_today_schedule_df()
 
     if fleet is not None:
@@ -512,7 +500,6 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
             and not st.session_state["current_roster"].empty
         )
 
-        # Safe pre-initialization so button handlers never hit unbound variables
         prio_vans_selected = []
         van_name_col = next(
             (
@@ -651,7 +638,6 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
                 c1.metric("Today's Cortex Routes", len(routes_df))
                 c2.metric("Active Vans (Status: UP)", active_count)
 
-                # PRIORITY VAN PRE-ASSIGNMENT SELECTION
                 with st.expander(
                     "⭐ Priority Van Pre-Assignments (Force Vans on Road / Rotate Stale"
                     " Fleet)",
@@ -748,8 +734,6 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
                     )
                     st.rerun()
 
-            # Always compare Morning Attendance & Unrouted Check against the live interactive roster
-            # when active (so replacement drivers/sweepers drop off immediately), falling back to Cortex export
             effective_routed_names = (
                 _get_active_routed_names() if has_active_roster else cortex_drivers
             )
@@ -816,12 +800,10 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
                     )
                     unassigned_vans = [v for v in active_van_names if v not in used_vans]
 
-                    # Build Smart Backfill Pool once for Replace Driver, Add Sweeper, and Extra Route
                     smart_backfill_pool = _get_smart_backfill_options(
                         roster_df, today_sch_df, drivers_df
                     )
 
-                    # 1. SMART BACKFILL / REPLACE DRIVER
                     with col_sw1:
                         st.markdown("#### 🔄 Smart Backfill Swap")
                         if assigned_driver_options:
@@ -895,7 +877,6 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
                         else:
                             st.info("No drivers available.")
 
-                    # 2. REASSIGN VAN
                     with col_sw2:
                         st.markdown("#### 🚐 Reassign Van")
                         if assigned_driver_options and unassigned_vans:
@@ -979,7 +960,6 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
                         elif not unassigned_vans:
                             st.info("No unassigned active ('UP') vans available in fleet.")
 
-                    # 3. ADD SWEEPER
                     with col_sw3:
                         st.markdown("#### 🧹 Add Sweeper")
                         swp_labels = ["Unassigned Sweeper"] + [p[0] for p in smart_backfill_pool] + [
@@ -1102,7 +1082,6 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
                                 "No unassigned active ('UP') vans available in fleet tracker."
                             )
 
-                    # 4. REMOVE DRIVER / ROUTE ACTION
                     with col_sw4:
                         st.markdown("#### ❌ Remove Driver / Route")
                         if assigned_driver_options:
@@ -1157,7 +1136,6 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
 
                     st.markdown("---")
 
-                    # 5. ADD EXTRA ROUTE / LATE ROUTE ASSIGNMENT
                     st.markdown("#### ➕ Add Extra Route / Late Route Assignment")
                     st.caption(
                         "Manually append late Cortex routes or Extra Route Offers (EROs)"
@@ -1570,7 +1548,6 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
                     mime="text/csv",
                 )
         else:
-            # Even before uploading today's Cortex file, show everyone scheduled today if a schedule exists
             if today_sch_df is not None and not today_sch_df.empty:
                 _render_scheduled_not_routed_alert(
                     today_sch_df, [], drivers_df, curr_week_key, active_user
