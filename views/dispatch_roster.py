@@ -1,6 +1,4 @@
 import datetime
-from difflib import SequenceMatcher
-import re
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
@@ -19,6 +17,7 @@ from engine import (
     save_snapshot_file,
     save_weekly_schedule_to_storage,
 )
+from modules.constants import INFRACTION_TYPES
 from modules.fleet import (
     find_matching_phone,
     process_driver_data,
@@ -33,52 +32,8 @@ from modules.roster import (
     run_auto_assignment,
     update_closing_checklist_assignments,
 )
-from views.driver_directory import INFRACTION_TYPES
+from modules.utils import is_driver_in_directory
 from views.scheduler_view import get_current_amazon_week_info
-
-
-def normalize_name(name_str):
-    if pd.isna(name_str) or not str(name_str).strip():
-        return ""
-
-    s = str(name_str).strip().lower()
-
-    if "," in s:
-        parts = [p.strip() for p in s.split(",", 1)]
-        if len(parts) == 2:
-            s = f"{parts[1]} {parts[0]}"
-
-    s = re.sub(r"[^a-z\s]", "", s)
-    tokens = s.split()
-
-    if not tokens:
-        return ""
-    if len(tokens) == 1:
-        return tokens[0]
-
-    return f"{tokens[0]} {tokens[-1]}"
-
-
-def is_driver_in_directory(
-    cortex_name, known_drivers_list, similarity_threshold=0.85
-):
-    cortex_norm = normalize_name(cortex_name)
-    if not cortex_norm:
-        return True
-
-    for known in known_drivers_list:
-        known_norm = normalize_name(known)
-
-        if cortex_norm == known_norm:
-            return True
-
-        if (
-            SequenceMatcher(None, cortex_norm, known_norm).ratio()
-            >= similarity_threshold
-        ):
-            return True
-
-    return False
 
 
 def format_van_with_recency_and_size(van_bumper, fleet_df, last_driven_map):
@@ -557,6 +512,17 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
             and not st.session_state["current_roster"].empty
         )
 
+        # Safe pre-initialization so button handlers never hit unbound variables
+        prio_vans_selected = []
+        van_name_col = next(
+            (
+                c
+                for c in active_fleet_df.columns
+                if str(c).strip().lower() in ["van bumper", "vehiclename", "bumper"]
+            ),
+            active_fleet_df.columns[0] if not active_fleet_df.empty else "Van Bumper",
+        )
+
         if has_active_roster:
             r_col1, r_col2, r_col3 = st.columns([3, 1, 1])
 
@@ -698,15 +664,6 @@ def render_dispatch_roster_tab(cortex_file, update_live_roster_fn):
                         " a week."
                     )
 
-                    van_name_col = next(
-                        (
-                            c
-                            for c in active_fleet_df.columns
-                            if str(c).strip().lower()
-                            in ["van bumper", "vehiclename", "bumper"]
-                        ),
-                        active_fleet_df.columns[0],
-                    )
                     active_van_bumpers = (
                         active_fleet_df[van_name_col].astype(str).str.strip().tolist()
                         if not active_fleet_df.empty
