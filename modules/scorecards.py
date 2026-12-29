@@ -111,6 +111,190 @@ def _amazon_week_to_month_info(week_str):
     )
 
 
+def _parse_cortex_time_to_minutes(val):
+    """
+    Parses Cortex time strings like '6:20pm', '10:31am', or 'Dec 29 3:01am'
+    into minutes from midnight. Returns None if unparseable or 'Missing'.
+    """
+    if pd.isna(val):
+        return None
+    s = str(val).strip()
+    if not s or s.lower() in ["missing", "nan", "none", "null", "<na>"]:
+        return None
+    m = re.search(r"(\d{1,2}):(\d{2})\s*([ap]m)", s, flags=re.IGNORECASE)
+    if not m:
+        return None
+    hour = int(m.group(1))
+    minute = int(m.group(2))
+    ampm = m.group(3).lower()
+    if ampm == "pm" and hour != 12:
+        hour += 12
+    elif ampm == "am" and hour == 12:
+        hour = 0
+    return hour * 60 + minute
+
+
+def _compute_return_stem_minutes(last_stop_val, sign_out_val):
+    """
+    Computes Return Stem duration in minutes (App sign out - Last stop execution time).
+    Guards against forgotten/next-day sign-outs by returning None if negative or > 180 min.
+    """
+    if pd.isna(last_stop_val) or pd.isna(sign_out_val):
+        return None
+    ls_str = str(last_stop_val).strip()
+    so_str = str(sign_out_val).strip()
+    if any(x.lower() in ["missing", "nan", "none", ""] for x in (ls_str, so_str)):
+        return None
+
+    # If sign_out explicitly carries a date prefix (e.g. 'Dec 29 3:01am') while last_stop doesn't,
+    # it's almost always a forgotten late-night/next-day sign-out.
+    has_date_so = bool(re.match(r"^[A-Za-z]{3}\s+\d{1,2}\s+", so_str))
+    has_date_ls = bool(re.match(r"^[A-Za-z]{3}\s+\d{1,2}\s+", ls_str))
+    if has_date_so and not has_date_ls:
+        return None
+
+    ls_min = _parse_cortex_time_to_minutes(ls_str)
+    so_min = _parse_cortex_time_to_minutes(so_str)
+    if ls_min is None or so_min is None:
+        return None
+
+    diff = so_min - ls_min
+    if diff < 0 or diff > 180:
+        return None
+    return float(diff)
+
+
+def parse_itinerary_files(itinerary_files):
+    """
+    Parses one or more Cortex daily Itineraries_DDK6_*.xlsx / .csv exports.
+    - Converts 'Missing' strings to NaN.
+    - Filters out sweeper/rescuer rows (blank Planned outbound stem or '|' in Route code).
+    - Caps extreme outlier projected overtime values (> 360 or < -360 min) to NaN.
+    - Aggregates weekly pace metrics per Transporter Id (and normalized Driver Name fallback).
+    """
+    if not itinerary_files:
+        return pd.DataFrame()
+
+    if not isinstance(itinerary_files, (list, tuple)):
+        itinerary_files = [itinerary_files]
+
+    frames = []
+    for f in itinerary_files:
+        if f is None:
+            continue
+        try:
+            if isinstance(f, str):
+                if f.lower().endswith(".csv"):
+                    df = pd.read_csv(f, na_values=["Missing", "missing"])
+                else:
+                    df = pd.read_excel(f, na_values=["Missing", "missing"])
+            else:
+                fname = str(getattr(f, "name", "")).lower()
+                f.seek(0)
+                if fname.endswith(".csv"):
+                    df = pd.read_csv(f, na_values=["Missing", "missing"])
+                else:
+                    df = pd.read_excel(f, na_values=["Missing", "missing"])
+        except Exception:
+            try:
+                f.seek(0)
+                df = pd.read_csv(f, na_values=["Missing", "missing"])
+            except Exception:
+                continue
+
+        if df is not None and not df.empty:
+            df.columns = [str(c).strip() for c in df.columns]
+            frames.append(df)
+
+    if not frames:
+        return pd.DataFrame()
+
+    raw = pd.concat(frames, ignore_index=True)
+
+    # Filter out incomplete/mid-day rows if Progress Status exists (keep COMPLETE)
+    if "Progress Status" in raw.columns:
+        status_upper = raw["Progress Status"].astype(str).str.strip().str.upper()
+        if (status_upper == "COMPLETE").any():
+            raw = raw[status_upper == "COMPLETE"].copy()
+
+    # Filter out sweeper/rescuer rows (blank Planned outbound stem or '|' in Route code)
+    if "Planned outbound stem" in raw.columns:
+        raw = raw[raw["Planned outbound stem"].notna()].copy()
+    if "Route code" in raw.columns:
+        raw = raw[~raw["Route code"].astype(str).str.contains(r"\|", na=False)].copy()
+
+    if raw.empty:
+        return pd.DataFrame()
+
+    raw["Transporter Id"] = (
+        raw["Transporter Id"].astype(str).str.strip()
+        if "Transporter Id" in raw.columns
+        else ""
+    )
+    raw["Driver_Norm"] = (
+        raw["Driver name"].apply(normalize_name)
+        if "Driver name" in raw.columns
+        else ""
+    )
+
+    def _num(col):
+        if col not in raw.columns:
+            return pd.Series([float("nan")] * len(raw), index=raw.index)
+        return pd.to_numeric(raw[col], errors="coerce")
+
+    raw["SPH"] = _num("cortex_avg_pace_stops_per_hour")
+    raw["Overtime_Min"] = _num("projected overtime duration (minutes)")
+    # Guard against glitched routing outliers (e.g. +1234 min projected overtime)
+    raw.loc[(raw["Overtime_Min"] > 360) | (raw["Overtime_Min"] < -360), "Overtime_Min"] = float("nan")
+
+    raw["Dep_Diff_Min"] = _num("Departure time difference")
+    raw.loc[(raw["Dep_Diff_Min"] > 180) | (raw["Dep_Diff_Min"] < -120), "Dep_Diff_Min"] = float("nan")
+
+    raw["Outbound_Stem_Diff_Min"] = _num("Outbound stem difference")
+    raw["Break_Min"] = _num("Total break time used")
+
+    if "Last stop execution time" in raw.columns and "App sign out:" in raw.columns:
+        raw["Return_Stem_Min"] = raw.apply(
+            lambda r: _compute_return_stem_minutes(
+                r.get("Last stop execution time"), r.get("App sign out:")
+            ),
+            axis=1,
+        )
+    else:
+        raw["Return_Stem_Min"] = float("nan")
+
+    group_key = "Transporter Id" if (raw["Transporter Id"] != "").any() else "Driver_Norm"
+    agg = (
+        raw.groupby(group_key, as_index=False)
+        .agg(
+            Driver_Norm=("Driver_Norm", "first"),
+            Itin_Routes_Count=("SPH", "count"),
+            Avg_SPH=("SPH", "mean"),
+            Avg_Overtime_Min=("Overtime_Min", "mean"),
+            Avg_Dep_Diff_Min=("Dep_Diff_Min", "mean"),
+            Avg_Outbound_Stem_Diff_Min=("Outbound_Stem_Diff_Min", "mean"),
+            Avg_Return_Stem_Min=("Return_Stem_Min", "mean"),
+            Avg_Break_Min=("Break_Min", "mean"),
+        )
+    )
+    if group_key == "Transporter Id":
+        agg = agg.rename(columns={"Transporter Id": "Transporter_Id"})
+    else:
+        agg["Transporter_Id"] = ""
+
+    for c in [
+        "Avg_SPH",
+        "Avg_Overtime_Min",
+        "Avg_Dep_Diff_Min",
+        "Avg_Outbound_Stem_Diff_Min",
+        "Avg_Return_Stem_Min",
+        "Avg_Break_Min",
+    ]:
+        agg[c] = agg[c].round(1)
+
+    return agg
+
+
 def get_available_scorecard_months(master_scorecards_df):
     if (
         master_scorecards_df is None
@@ -402,7 +586,12 @@ def get_driver_historical_trend(master_scorecards_df, driver_name):
 
 
 def calculate_unified_scorecard(
-    overview_file, cdf_file=None, concessions_file=None, rts_file=None, dvic_file=None
+    overview_file,
+    cdf_file=None,
+    concessions_file=None,
+    rts_file=None,
+    dvic_file=None,
+    itinerary_files=None,
 ):
     if not overview_file:
         raise ValueError("Primary Overview Scorecard file is mandatory.")
@@ -604,6 +793,41 @@ def calculate_unified_scorecard(
                     rushed_count = int(group["is_rushed"].sum())
                     summary.loc[summary["match_key"] == matched_key, "dvic_penalty"] += float(rushed_count * 5.0)
                     summary.loc[summary["match_key"] == matched_key, "DVIC_Count"] += rushed_count
+
+    # Optional Cortex Daily Itineraries (Pace, Outbound Stem, Return Stem, Overtime)
+    pace_cols = [
+        "Itin_Routes_Count",
+        "Avg_SPH",
+        "Avg_Overtime_Min",
+        "Avg_Dep_Diff_Min",
+        "Avg_Outbound_Stem_Diff_Min",
+        "Avg_Return_Stem_Min",
+        "Avg_Break_Min",
+    ]
+    for pc in pace_cols:
+        summary[pc] = float("nan")
+
+    itin_agg = parse_itinerary_files(itinerary_files)
+    if itin_agg is not None and not itin_agg.empty:
+        tid_lookup = {
+            str(r["Transporter_Id"]).strip(): r
+            for _, r in itin_agg.iterrows()
+            if str(r.get("Transporter_Id", "")).strip()
+        }
+        name_lookup = {
+            str(r["Driver_Norm"]).strip(): r
+            for _, r in itin_agg.iterrows()
+            if str(r.get("Driver_Norm", "")).strip()
+        }
+        for idx, row in summary.iterrows():
+            tid = str(row.get("Transporter ID", "")).strip()
+            d_norm = normalize_name(row.get("Driver Name", ""))
+            matched_row = tid_lookup.get(tid) if tid else None
+            if matched_row is None and d_norm:
+                matched_row = name_lookup.get(d_norm)
+            if matched_row is not None:
+                for pc in pace_cols:
+                    summary.loc[idx, pc] = matched_row.get(pc, float("nan"))
 
     incidents_df = load_local_incidents_log()
     summary["Recognition_Eligible"] = True
@@ -1048,6 +1272,20 @@ def format_private_driver_scorecard_message(
             f"• **Rescues Performed:** **{rescues_perf}** | **Times Rescued:** **{times_rescued}**"
         )
 
+    # Optional Pace & Stem Snapshot from Cortex Itineraries
+    avg_sph = pd.to_numeric(row.get("Avg_SPH"), errors="coerce")
+    avg_ot = pd.to_numeric(row.get("Avg_Overtime_Min"), errors="coerce")
+    avg_stem = pd.to_numeric(row.get("Avg_Outbound_Stem_Diff_Min"), errors="coerce")
+    if pd.notna(avg_sph) or pd.notna(avg_ot) or pd.notna(avg_stem):
+        pace_parts = []
+        if pd.notna(avg_sph):
+            pace_parts.append(f"SPH: **{avg_sph:.1f}**")
+        if pd.notna(avg_ot):
+            pace_parts.append(f"Ahead/Behind: **{avg_ot:+.0f} min**")
+        if pd.notna(avg_stem):
+            pace_parts.append(f"Outbound Stem Diff: **{avg_stem:+.0f} min**")
+        lines.append(f"• **Pace Summary:** " + " | ".join(pace_parts))
+
     coaching_items = []
 
     cdf_pen = float(pd.to_numeric(row.get("CDF_Penalty", 0), errors="coerce") or 0.0)
@@ -1161,12 +1399,6 @@ def create_private_scorecard_thread(
     driver_name: str,
     discord_user_id: str,
 ):
-    """
-    Creates a private thread and attempts to add the driver.
-    Returns (thread_id, member_warning_or_None) so a 404 on thread-members
-    (e.g., bad/truncated Discord ID or user left server) never throws away the
-    new thread_id or skips saving it.
-    """
     headers = {
         "Authorization": f"Bot {bot_token}",
         "Content-Type": "application/json",
@@ -1214,14 +1446,6 @@ def push_weekly_scorecards_to_discord(
     progress_callback=None,
     batch_limit: int = None,
 ) -> dict:
-    """
-    Discord-authoritative push for a single batch (or full df).
-    1. Fetches all existing active/archived private threads from Discord first so
-       it NEVER creates duplicate threads.
-    2. Checks each thread's latest messages before posting so it NEVER sends
-       duplicate scorecards for the same week.
-    3. Saves master_drivers.xlsx once in `finally:` and clears cache.
-    """
     token = (bot_token or os.environ.get("DISCORD_BOT_TOKEN", "")).strip()
     chan_id = (channel_id or os.environ.get("SCORECARDS_CHANNEL_ID", "")).strip()
 
