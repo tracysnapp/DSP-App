@@ -14,35 +14,11 @@ from engine import (
     safe_save_dataframe,
     save_driver_attendance,
 )
+from modules.constants import INFRACTION_TYPES
 from modules.fleet import process_driver_data
 from modules.schedule import calculate_driver_attendance_metrics
+from modules.utils import normalize_name
 from views.scheduler_view import get_current_amazon_week_info
-
-INFRACTION_TYPES = [
-    "Late Arrival (< 15 mins)",
-    "Late Arrival (15+ mins)",
-    "Call-Out (Excused)",
-    "Call-Out (Unexcused)",
-    "No-Call / No-Show",
-    "Incomplete Shift / Left Early",
-]
-
-
-def _norm_driver_key(name_str: str) -> str:
-    if pd.isna(name_str) or not str(name_str).strip():
-        return ""
-    s = str(name_str).strip().lower()
-    if "," in s:
-        parts = [p.strip() for p in s.split(",", 1)]
-        if len(parts) == 2:
-            s = f"{parts[1]} {parts[0]}"
-    s = re.sub(r"[^a-z\s]", "", s)
-    tokens = s.split()
-    if not tokens:
-        return ""
-    if len(tokens) == 1:
-        return tokens[0]
-    return f"{tokens[0]} {tokens[-1]}"
 
 
 def _clean_cell(val) -> str:
@@ -76,7 +52,7 @@ def _compare_cortex_import(existing_df: pd.DataFrame, imported_df: pd.DataFrame)
     norm_to_exist_idx = {}
     for idx, row in exist.iterrows():
         tid = _clean_cell(row.get("Transporter ID", "")).upper()
-        nrm = _norm_driver_key(row.get("Driver Name", ""))
+        nrm = normalize_name(row.get("Driver Name", ""))
         if tid:
             tid_to_exist_idx[tid] = idx
         if nrm:
@@ -94,7 +70,7 @@ def _compare_cortex_import(existing_df: pd.DataFrame, imported_df: pd.DataFrame)
         if not imp_name:
             continue
         imp_tid = _clean_cell(i_row.get("Transporter ID", "")).upper()
-        imp_norm = _norm_driver_key(imp_name)
+        imp_norm = normalize_name(imp_name)
 
         matched_idx = None
         if imp_tid and imp_tid in tid_to_exist_idx:
@@ -376,8 +352,8 @@ def render_driver_directory_tab():
                         dup_name = False
                         if not drivers_df.empty and "Driver Name" in drivers_df.columns:
                             dup_name = (
-                                drivers_df["Driver Name"].apply(_norm_driver_key)
-                                == _norm_driver_key(clean_name)
+                                drivers_df["Driver Name"].apply(normalize_name)
+                                == normalize_name(clean_name)
                             ).any()
 
                         if dup_tid:
