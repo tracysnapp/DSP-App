@@ -23,6 +23,7 @@ from modules.scorecards import (
     get_monthly_leaderboard,
     push_weekly_scorecards_to_discord,
 )
+from modules.utils import get_fleet_van_options, get_prioritized_driver_dropdown
 
 INCIDENT_SEVERITIES = [
     "Minor (-3 pts | 7-Day Recognition Hold)",
@@ -43,64 +44,6 @@ INCIDENT_CATEGORIES = [
     "Gross Insubordination / Policy",
     "Other",
 ]
-
-
-def _get_prioritized_incident_drivers():
-    drivers_df = st.session_state.get("drivers_df")
-    current_roster = st.session_state.get("current_roster")
-
-    on_road = []
-    if current_roster is not None and not current_roster.empty:
-        for col in ["Driver", "Helper"]:
-            if col in current_roster.columns:
-                for val in current_roster[col].dropna().unique():
-                    v = str(val).strip()
-                    if v and v.lower() not in ["nan", "none", "null", "unassigned"] and v not in on_road:
-                        on_road.append(v)
-
-    all_drivers = []
-    if drivers_df is not None and not drivers_df.empty and "Driver Name" in drivers_df.columns:
-        all_drivers = sorted(drivers_df["Driver Name"].dropna().astype(str).str.strip().unique().tolist())
-
-    options = []
-    label_map = {}
-    seen = set()
-
-    for name in sorted(on_road):
-        lbl = f"🟢 {name} (On Road Today)"
-        options.append(lbl)
-        label_map[lbl] = name
-        seen.add(name.lower())
-
-    for name in all_drivers:
-        if name and name.lower() not in seen:
-            options.append(name)
-            label_map[name] = name
-            seen.add(name.lower())
-
-    return options, label_map
-
-
-def _get_fleet_van_options():
-    fleet_df = st.session_state.get("fleet_df")
-    vans = ["N/A"]
-    if fleet_df is not None and not fleet_df.empty:
-        bumper_col = next(
-            (c for c in fleet_df.columns if c in ["Van Bumper", "vehicleName", "Bumper #"]),
-            None,
-        )
-        if bumper_col:
-            raw_vans = (
-                fleet_df[bumper_col]
-                .dropna()
-                .astype(str)
-                .str.strip()
-                .str.replace(r"\.0$", "", regex=True)
-                .unique()
-                .tolist()
-            )
-            vans.extend(sorted([v for v in raw_vans if v and v.upper() != "UNNAMED"]))
-    return vans
 
 
 def _build_dotm_discord_message(month_label: str, winner_row: pd.Series, runners_up_df: pd.DataFrame) -> str:
@@ -478,8 +421,12 @@ def render_scorecards_tab():
 
         st.markdown("---")
 
-        driver_opts, driver_label_map = _get_prioritized_incident_drivers()
-        van_opts = _get_fleet_van_options()
+        driver_opts, driver_label_map = get_prioritized_driver_dropdown(
+            st.session_state.get("drivers_df"),
+            st.session_state.get("current_roster"),
+            active_only=False,
+        )
+        van_opts = get_fleet_van_options(st.session_state.get("fleet_df"))
 
         with st.expander("➕ Log New Driver Incident / Infraction", expanded=False):
             with st.form("new_incident_form", clear_on_submit=True):
