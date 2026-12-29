@@ -170,7 +170,7 @@ def render_scorecards_tab():
     if sub_nav == "📥 Weekly Upload & Calc":
         st.markdown("#### Upload Weekly Amazon Scorecard Exports")
         st.caption(
-            "Automatically merges CDF, Concessions, Quality RTS, DVIC Audit, Master Incidents, and Rescues into a volume-normalized Unified Composite DQI Score."
+            "Automatically merges CDF, Concessions, Quality RTS, DVIC Audit, optional daily Cortex Itineraries (pace & stem times), Master Incidents, and Rescues into a volume-normalized Unified Composite DQI Score."
         )
 
         u1, u2 = st.columns(2)
@@ -201,6 +201,12 @@ def render_scorecards_tab():
                 type=["csv", "xlsx"],
                 key="sc_dvic_up",
             )
+            itinerary_files = st.file_uploader(
+                "6. Daily Cortex Itineraries (Optional — Multi-File for Pace & Stem)",
+                type=["xlsx", "csv"],
+                accept_multiple_files=True,
+                key="sc_itin_up",
+            )
 
         if st.button("⚡ Calculate & Save Weekly Scorecard", type="primary", use_container_width=True):
             if not overview_file:
@@ -214,13 +220,14 @@ def render_scorecards_tab():
                             concessions_file=concessions_file,
                             rts_file=rts_file,
                             dvic_file=dvic_file,
+                            itinerary_files=itinerary_files,
                         )
                         updated_master = append_to_master_scorecards_ledger(calc_df)
                         load_local_scorecards.clear()
                         st.session_state["scorecards_df"] = updated_master
                         st.session_state["latest_calc_scorecard"] = calc_df
                         log_dispatch_action(
-                            f"Processed and saved weekly scorecard ({len(calc_df)} drivers).",
+                            f"Processed and saved weekly scorecard ({len(calc_df)} drivers, {len(itinerary_files or [])} itinerary file(s)).",
                             username=st.session_state.get("user_name"),
                         )
                         st.toast(f"Scorecard calculated for {len(calc_df)} drivers!", icon="📊")
