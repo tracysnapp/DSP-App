@@ -9,62 +9,8 @@ from engine import (
     save_driver_rescue,
     update_driver_rescue,
 )
-
-RESCUE_REASONS = [
-    "Behind on Route",
-    "Slow Pace",
-    "Route Overload / High Stop Count",
-    "Van Breakdown / Mechanical",
-    "Medical / Personal Emergency",
-    "Weather / Traffic Delay",
-    "Other",
-]
-
-RESCUER_TYPES = [
-    "Route Driver (Completed Route)",
-    "Sweeper / Helper (No Bonus)",
-]
-
-
-def _get_prioritized_driver_list():
-    drivers_df = st.session_state.get("drivers_df")
-    current_roster = st.session_state.get("current_roster")
-
-    on_road_names = []
-    if current_roster is not None and not current_roster.empty:
-        for col in ["Driver", "Helper"]:
-            if col in current_roster.columns:
-                for val in current_roster[col].dropna().unique():
-                    clean_v = str(val).strip()
-                    if clean_v and clean_v.lower() not in ["nan", "none", "null", "unassigned"]:
-                        if clean_v not in on_road_names:
-                            on_road_names.append(clean_v)
-
-    all_active = []
-    if drivers_df is not None and not drivers_df.empty and "Driver Name" in drivers_df.columns:
-        if "Status" in drivers_df.columns:
-            active_df = drivers_df[drivers_df["Status"].astype(str).str.upper() != "INACTIVE"]
-        else:
-            active_df = drivers_df
-        all_active = sorted(active_df["Driver Name"].dropna().astype(str).str.strip().unique().tolist())
-
-    options = []
-    label_to_name = {}
-    seen = set()
-
-    for name in sorted(on_road_names):
-        lbl = f"🟢 {name} (On Road Today)"
-        options.append(lbl)
-        label_to_name[lbl] = name
-        seen.add(name.lower())
-
-    for name in all_active:
-        if name and name.lower() not in seen:
-            options.append(name)
-            label_to_name[name] = name
-            seen.add(name.lower())
-
-    return options, label_to_name
+from modules.constants import RESCUE_REASONS, RESCUER_TYPES
+from modules.utils import get_prioritized_driver_dropdown
 
 
 def render_rescues_tab():
@@ -101,7 +47,11 @@ def render_rescues_tab():
 
     st.markdown("---")
 
-    driver_options, label_to_name = _get_prioritized_driver_list()
+    driver_options, label_to_name = get_prioritized_driver_dropdown(
+        st.session_state.get("drivers_df"),
+        st.session_state.get("current_roster"),
+        active_only=True,
+    )
 
     # Log New Rescue Expander
     with st.expander("➕ Log New Rescue / Sweep", expanded=True):
@@ -205,13 +155,17 @@ def render_rescues_tab():
                 is_sweeper = "sweeper" in str(r.get("Rescuer Type", "")).lower()
 
                 if r_driver:
-                    impact_map.setdefault(r_driver, {"Times Rescued (Penalized)": 0, "Route Assists (+5)": 0, "Net Points": 0})
+                    impact_map.setdefault(
+                        r_driver, {"Times Rescued (Penalized)": 0, "Route Assists (+5)": 0, "Net Points": 0}
+                    )
                     if is_pen:
                         impact_map[r_driver]["Times Rescued (Penalized)"] += 1
                         impact_map[r_driver]["Net Points"] -= 5
 
                 if p_driver:
-                    impact_map.setdefault(p_driver, {"Times Rescued (Penalized)": 0, "Route Assists (+5)": 0, "Net Points": 0})
+                    impact_map.setdefault(
+                        p_driver, {"Times Rescued (Penalized)": 0, "Route Assists (+5)": 0, "Net Points": 0}
+                    )
                     if not is_sweeper:
                         impact_map[p_driver]["Route Assists (+5)"] += 1
                         impact_map[p_driver]["Net Points"] += 5
