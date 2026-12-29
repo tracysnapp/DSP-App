@@ -146,8 +146,6 @@ def _compute_return_stem_minutes(last_stop_val, sign_out_val):
     if any(x.lower() in ["missing", "nan", "none", ""] for x in (ls_str, so_str)):
         return None
 
-    # If sign_out explicitly carries a date prefix (e.g. 'Dec 29 3:01am') while last_stop doesn't,
-    # it's almost always a forgotten late-night/next-day sign-out.
     has_date_so = bool(re.match(r"^[A-Za-z]{3}\s+\d{1,2}\s+", so_str))
     has_date_ls = bool(re.match(r"^[A-Za-z]{3}\s+\d{1,2}\s+", ls_str))
     if has_date_so and not has_date_ls:
@@ -164,37 +162,77 @@ def _compute_return_stem_minutes(last_stop_val, sign_out_val):
     return float(diff)
 
 
-def parse_itinerary_files(itinerary_files):
+def _extract_date_from_itinerary_file(df, filename: str):
+    """Tries to pull a single date from the filename or common Cortex date columns."""
+    m = re.search(r"(\d{4})[-_](\d{2})[-_](\d{2})", str(filename))
+    if m:
+        try:
+            return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            pass
+
+    for col in df.columns:
+        if "date" in str(col).lower():
+            parsed = pd.to_datetime(df[col], errors="coerce").dropna()
+            if not parsed.empty:
+                return parsed.mode().iloc[0].date()
+    return None
+
+
+def inspect_itinerary_files(itinerary_files, expected_week_str: str = None):
     """
-    Parses one or more Cortex daily Itineraries_DDK6_*.xlsx / .csv exports.
-    - Converts 'Missing' strings to NaN.
-    - Filters out sweeper/rescuer rows (blank Planned outbound stem or '|' in Route code).
-    - Caps extreme outlier projected overtime values (> 360 or < -360 min) to NaN.
-    - Aggregates weekly pace metrics per Transporter Id (and normalized Driver Name fallback).
+    Validates uploaded daily Cortex itinerary files against the target Amazon week.
+    Returns (valid_frames, report_dict).
     """
+    report = {
+        "files_seen": 0,
+        "files_valid": 0,
+        "duplicate_files": [],
+        "out_of_week_files": [],
+        "undated_files": [],
+        "dates_found": [],
+        "missing_dates": [],
+        "duplicate_rows_dropped": 0,
+        "week_start": None,
+        "week_end": None,
+    }
+
     if not itinerary_files:
-        return pd.DataFrame()
+        return [], report
 
     if not isinstance(itinerary_files, (list, tuple)):
         itinerary_files = [itinerary_files]
 
-    frames = []
+    w_start = w_end = None
+    if expected_week_str:
+        _, _, w_start, w_end = _amazon_week_to_month_info(expected_week_str)
+        report["week_start"] = w_start
+        report["week_end"] = w_end
+
+    seen_dates_by_file = set()
+    valid_frames = []
+    dates_found = set()
+
     for f in itinerary_files:
         if f is None:
             continue
+        report["files_seen"] += 1
+        fname = str(getattr(f, "name", f))
+
         try:
             if isinstance(f, str):
-                if f.lower().endswith(".csv"):
-                    df = pd.read_csv(f, na_values=["Missing", "missing"])
-                else:
-                    df = pd.read_excel(f, na_values=["Missing", "missing"])
+                df = (
+                    pd.read_csv(f, na_values=["Missing", "missing"])
+                    if f.lower().endswith(".csv")
+                    else pd.read_excel(f, na_values=["Missing", "missing"])
+                )
             else:
-                fname = str(getattr(f, "name", "")).lower()
                 f.seek(0)
-                if fname.endswith(".csv"):
-                    df = pd.read_csv(f, na_values=["Missing", "missing"])
-                else:
-                    df = pd.read_excel(f, na_values=["Missing", "missing"])
+                df = (
+                    pd.read_csv(f, na_values=["Missing", "missing"])
+                    if fname.lower().endswith(".csv")
+                    else pd.read_excel(f, na_values=["Missing", "missing"])
+                )
         except Exception:
             try:
                 f.seek(0)
@@ -202,14 +240,59 @@ def parse_itinerary_files(itinerary_files):
             except Exception:
                 continue
 
-        if df is not None and not df.empty:
-            df.columns = [str(c).strip() for c in df.columns]
-            frames.append(df)
+        if df is None or df.empty:
+            continue
 
+        df.columns = [str(c).strip() for c in df.columns]
+        file_date = _extract_date_from_itinerary_file(df, fname)
+
+        if file_date is None:
+            report["undated_files"].append(fname)
+        else:
+            if w_start and w_end and not (w_start <= file_date <= w_end):
+                report["out_of_week_files"].append(f"{fname} ({file_date})")
+                continue
+
+            if file_date in seen_dates_by_file:
+                report["duplicate_files"].append(f"{fname} ({file_date})")
+            else:
+                seen_dates_by_file.add(file_date)
+                dates_found.add(file_date)
+
+        df["_Itin_Date"] = str(file_date) if file_date else ""
+        valid_frames.append(df)
+        report["files_valid"] += 1
+
+    report["dates_found"] = sorted(dates_found)
+    if w_start and w_end:
+        expected_days = {w_start + datetime.timedelta(days=i) for i in range(7)}
+        report["missing_dates"] = sorted(expected_days - dates_found)
+
+    return valid_frames, report
+
+
+def parse_itinerary_files(itinerary_files, expected_week_str: str = None, return_report: bool = False):
+    """
+    Parses one or more Cortex daily Itineraries_DDK6_*.xlsx / .csv exports.
+    - Validates file dates against the target Amazon week (if provided).
+    - Deduplicates duplicate day-files and duplicate (date, Transporter Id, Route code) rows.
+    - Filters out sweeper/rescuer rows (blank Planned outbound stem or '|' in Route code).
+    - Caps extreme outlier projected overtime values (> 360 or < -360 min) to NaN.
+    - Aggregates weekly pace metrics per Transporter Id (and normalized Driver Name fallback).
+    """
+    frames, report = inspect_itinerary_files(itinerary_files, expected_week_str=expected_week_str)
     if not frames:
-        return pd.DataFrame()
+        empty_df = pd.DataFrame()
+        return (empty_df, report) if return_report else empty_df
 
     raw = pd.concat(frames, ignore_index=True)
+
+    # Row-level deduplication (prevents double-weighting if a day file is uploaded twice)
+    dedup_cols = [c for c in ["_Itin_Date", "Transporter Id", "Route code"] if c in raw.columns]
+    if dedup_cols:
+        before_cnt = len(raw)
+        raw = raw.drop_duplicates(subset=dedup_cols, keep="last").reset_index(drop=True)
+        report["duplicate_rows_dropped"] = before_cnt - len(raw)
 
     # Filter out incomplete/mid-day rows if Progress Status exists (keep COMPLETE)
     if "Progress Status" in raw.columns:
@@ -224,7 +307,8 @@ def parse_itinerary_files(itinerary_files):
         raw = raw[~raw["Route code"].astype(str).str.contains(r"\|", na=False)].copy()
 
     if raw.empty:
-        return pd.DataFrame()
+        empty_df = pd.DataFrame()
+        return (empty_df, report) if return_report else empty_df
 
     raw["Transporter Id"] = (
         raw["Transporter Id"].astype(str).str.strip()
@@ -244,7 +328,6 @@ def parse_itinerary_files(itinerary_files):
 
     raw["SPH"] = _num("cortex_avg_pace_stops_per_hour")
     raw["Overtime_Min"] = _num("projected overtime duration (minutes)")
-    # Guard against glitched routing outliers (e.g. +1234 min projected overtime)
     raw.loc[(raw["Overtime_Min"] > 360) | (raw["Overtime_Min"] < -360), "Overtime_Min"] = float("nan")
 
     raw["Dep_Diff_Min"] = _num("Departure time difference")
@@ -292,7 +375,7 @@ def parse_itinerary_files(itinerary_files):
     ]:
         agg[c] = agg[c].round(1)
 
-    return agg
+    return (agg, report) if return_report else agg
 
 
 def get_available_scorecard_months(master_scorecards_df):
@@ -592,6 +675,7 @@ def calculate_unified_scorecard(
     rts_file=None,
     dvic_file=None,
     itinerary_files=None,
+    return_itinerary_report: bool = False,
 ):
     if not overview_file:
         raise ValueError("Primary Overview Scorecard file is mandatory.")
@@ -807,7 +891,16 @@ def calculate_unified_scorecard(
     for pc in pace_cols:
         summary[pc] = float("nan")
 
-    itin_agg = parse_itinerary_files(itinerary_files)
+    expected_week_str = (
+        summary["Week"].dropna().mode().iloc[0]
+        if not summary["Week"].dropna().empty
+        else None
+    )
+    itin_agg, itin_report = parse_itinerary_files(
+        itinerary_files,
+        expected_week_str=expected_week_str,
+        return_report=True,
+    )
     if itin_agg is not None and not itin_agg.empty:
         tid_lookup = {
             str(r["Transporter_Id"]).strip(): r
@@ -967,7 +1060,8 @@ def calculate_unified_scorecard(
         "Volume_Exposure_Factor",
         "Normalized_Penalty",
     ]
-    return summary.drop(columns=[c for c in drop_cols if c in summary.columns])
+    result_df = summary.drop(columns=[c for c in drop_cols if c in summary.columns])
+    return (result_df, itin_report) if return_itinerary_report else result_df
 
 
 def append_to_master_scorecards_ledger(new_scorecard_df):
@@ -1272,7 +1366,6 @@ def format_private_driver_scorecard_message(
             f"• **Rescues Performed:** **{rescues_perf}** | **Times Rescued:** **{times_rescued}**"
         )
 
-    # Optional Pace & Stem Snapshot from Cortex Itineraries
     avg_sph = pd.to_numeric(row.get("Avg_SPH"), errors="coerce")
     avg_ot = pd.to_numeric(row.get("Avg_Overtime_Min"), errors="coerce")
     avg_stem = pd.to_numeric(row.get("Avg_Outbound_Stem_Diff_Min"), errors="coerce")
@@ -1284,7 +1377,7 @@ def format_private_driver_scorecard_message(
             pace_parts.append(f"Ahead/Behind: **{avg_ot:+.0f} min**")
         if pd.notna(avg_stem):
             pace_parts.append(f"Outbound Stem Diff: **{avg_stem:+.0f} min**")
-        lines.append(f"• **Pace Summary:** " + " | ".join(pace_parts))
+        lines.append("• **Pace Summary:** " + " | ".join(pace_parts))
 
     coaching_items = []
 
