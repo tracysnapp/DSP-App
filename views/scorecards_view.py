@@ -79,6 +79,43 @@ def _build_dotm_discord_message(month_label: str, winner_row: pd.Series, runners
     return "\n".join(lines)
 
 
+def _render_itinerary_validation_report(report: dict):
+    if not report or report.get("files_seen", 0) == 0:
+        return
+
+    w_start = report.get("week_start")
+    w_end = report.get("week_end")
+    out_of_week = report.get("out_of_week_files", [])
+    missing_dates = report.get("missing_dates", [])
+    dup_files = report.get("duplicate_files", [])
+    dup_rows = report.get("duplicate_rows_dropped", 0)
+    undated = report.get("undated_files", [])
+
+    if out_of_week:
+        st.error(
+            f"🚫 **Out-of-week itinerary file(s) excluded** (expected `{w_start}` to `{w_end}`): "
+            + ", ".join(f"`{x}`" for x in out_of_week)
+        )
+    if missing_dates:
+        missing_str = ", ".join(d.strftime("%a %m/%d") for d in missing_dates)
+        st.warning(
+            f"⚠️ **Incomplete week:** {len(missing_dates)} of 7 day(s) missing from uploaded itineraries — {missing_str}"
+        )
+    if dup_files or dup_rows > 0:
+        parts = []
+        if dup_files:
+            parts.append(f"duplicate day-file(s): {', '.join(f'`{x}`' for x in dup_files)}")
+        if dup_rows > 0:
+            parts.append(f"**{dup_rows}** duplicate route row(s) removed")
+        st.info("🧹 **Auto-deduplicated:** " + " | ".join(parts))
+    if undated:
+        st.caption(
+            "ℹ️ Could not detect a date in: " + ", ".join(f"`{x}`" for x in undated)
+        )
+    if not out_of_week and not missing_dates and w_start and w_end:
+        st.success(f"✅ All 7 days verified for Amazon week `{w_start}` to `{w_end}`.")
+
+
 def render_scorecards_tab():
     st.subheader("📊 Driver Scorecards, Rankings & Incident Management")
 
@@ -157,18 +194,20 @@ def render_scorecards_tab():
             else:
                 try:
                     with st.spinner("Computing Unified Composite DQI Scores..."):
-                        calc_df = calculate_unified_scorecard(
+                        calc_df, itin_report = calculate_unified_scorecard(
                             overview_file=overview_file,
                             cdf_file=cdf_file,
                             concessions_file=concessions_file,
                             rts_file=rts_file,
                             dvic_file=dvic_file,
                             itinerary_files=itinerary_files,
+                            return_itinerary_report=True,
                         )
                         updated_master = append_to_master_scorecards_ledger(calc_df)
                         load_local_scorecards.clear()
                         st.session_state["scorecards_df"] = updated_master
                         st.session_state["latest_calc_scorecard"] = calc_df
+                        st.session_state["latest_itin_report"] = itin_report
                         log_dispatch_action(
                             f"Processed and saved weekly scorecard ({len(calc_df)} drivers, {len(itinerary_files or [])} itinerary file(s)).",
                             username=st.session_state.get("user_name"),
@@ -176,6 +215,9 @@ def render_scorecards_tab():
                         st.toast(f"Scorecard calculated for {len(calc_df)} drivers!", icon="📊")
                 except Exception as e:
                     st.error(f"Error calculating scorecard: {e}")
+
+        if "latest_itin_report" in st.session_state:
+            _render_itinerary_validation_report(st.session_state["latest_itin_report"])
 
         if "latest_calc_scorecard" in st.session_state and not st.session_state["latest_calc_scorecard"].empty:
             st.markdown("#### Latest Calculated Results")
