@@ -1,4 +1,3 @@
-import pandas as pd
 import streamlit as st
 from engine import (
     APP_ACCESS_PIN,
@@ -30,8 +29,18 @@ from views.dispatch_roster import render_dispatch_roster_tab
 from views.driver_directory import render_driver_directory_tab
 from views.fleet_phones_view import render_fleet_tab
 from views.rescues_view import render_rescues_tab
-from views.scheduler_view import render_scheduler_tab
+from views.scheduler import render_scheduler_tab
 from views.scorecards_view import render_scorecards_tab
+
+STATE_LOADERS = {
+    "fleet_df": load_local_fleet,
+    "phones_df": load_local_phones,
+    "drivers_df": load_local_drivers,
+    "scorecards_df": load_local_scorecards,
+    "access_df": load_local_access_codes,
+    "attendance_log_df": load_local_attendance_log,
+    "incidents_log_df": load_local_incidents_log,
+}
 
 # Page Configuration
 st.set_page_config(
@@ -41,7 +50,6 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# Tighten default Streamlit top padding and polish navigation bar spacing
 st.markdown(
     """
     <style>
@@ -70,8 +78,7 @@ if not st.session_state["authenticated"]:
         with st.form("login_form", clear_on_submit=False):
             u_in = st.text_input("Username")
             p_in = st.text_input("Password", type="password")
-            submitted = st.form_submit_button("Sign In", use_container_width=True)
-            if submitted:
+            if st.form_submit_button("Sign In", use_container_width=True):
                 ok, role, display_name = authenticate_user(u_in, p_in)
                 if ok:
                     st.session_state["authenticated"] = True
@@ -86,8 +93,7 @@ if not st.session_state["authenticated"]:
         st.caption("Station DDK6 • Enter Command Desk PIN")
         with st.form("pin_gate_form", clear_on_submit=True):
             pin_in = st.text_input("Access PIN", type="password", max_chars=20)
-            submitted = st.form_submit_button("Unlock Workspace", use_container_width=True)
-            if submitted:
+            if st.form_submit_button("Unlock Workspace", use_container_width=True):
                 if verify_access_pin(pin_in):
                     st.session_state["authenticated"] = True
                     st.session_state["user_role"] = "Admin"
@@ -101,7 +107,6 @@ if not st.session_state["authenticated"]:
                     st.error("Incorrect PIN.")
         st.stop()
     else:
-        # Instant auto-authenticate when no PIN or login requirement is configured
         st.session_state["authenticated"] = True
         st.session_state["user_role"] = "Admin"
         st.session_state["user_name"] = "Operations Manager"
@@ -113,25 +118,13 @@ if "snapshots_cleaned" not in st.session_state:
     cleanup_old_snapshots(days_to_keep=30)
     st.session_state["snapshots_cleaned"] = True
 
-if "fleet_df" not in st.session_state or st.session_state["fleet_df"] is None:
-    st.session_state["fleet_df"] = load_local_fleet()
-if "phones_df" not in st.session_state or st.session_state["phones_df"] is None:
-    st.session_state["phones_df"] = load_local_phones()
-if "drivers_df" not in st.session_state or st.session_state["drivers_df"] is None:
-    st.session_state["drivers_df"] = load_local_drivers()
-if "scorecards_df" not in st.session_state or st.session_state["scorecards_df"] is None:
-    st.session_state["scorecards_df"] = load_local_scorecards()
-if "access_df" not in st.session_state or st.session_state["access_df"] is None:
-    st.session_state["access_df"] = load_local_access_codes()
-if "attendance_log_df" not in st.session_state or st.session_state["attendance_log_df"] is None:
-    st.session_state["attendance_log_df"] = load_local_attendance_log()
-if "incidents_log_df" not in st.session_state or st.session_state["incidents_log_df"] is None:
-    st.session_state["incidents_log_df"] = load_local_incidents_log()
+for state_key, loader_fn in STATE_LOADERS.items():
+    if st.session_state.get(state_key) is None:
+        st.session_state[state_key] = loader_fn()
 
 if "active_roster_label" not in st.session_state:
     st.session_state["active_roster_label"] = "None Loaded"
 
-# --- AUTO-LOAD LATEST HISTORICAL SNAPSHOT & CLOSING CHECKLIST ON LAUNCH ---
 if "current_roster" not in st.session_state:
     snapshot_files = list_snapshot_files()
     if snapshot_files:
@@ -145,11 +138,11 @@ if "current_roster" not in st.session_state:
     else:
         st.session_state["current_roster"] = None
 
-if "closing_df" not in st.session_state or st.session_state["closing_df"] is None:
+if st.session_state.get("closing_df") is None:
     saved_closing = load_dataframe_auto(CLOSING_CHECKLIST_PATH)
     if saved_closing is not None and not saved_closing.empty:
-        st.session_state["closing_df"] = saved_closing.fillna("").astype(str).replace(
-            ["nan", "NaN", "None", "<NA>"], ""
+        st.session_state["closing_df"] = (
+            saved_closing.fillna("").astype(str).replace(["nan", "NaN", "None", "<NA>"], "")
         )
     elif st.session_state.get("current_roster") is not None and not st.session_state["current_roster"].empty:
         update_closing_checklist_assignments(st.session_state["current_roster"], st.session_state)
@@ -166,17 +159,12 @@ def update_live_roster(
 
     now_filename = f"roster_{get_local_now().strftime('%Y-%m-%d_%H%M')}.xlsx"
     saved_snap = save_snapshot_file(new_roster_df, now_filename)
-    st.session_state["active_roster_label"] = (
-        source_label if source_label else now_filename
-    )
+    st.session_state["active_roster_label"] = source_label if source_label else now_filename
 
     saved_closing = True
-    if (
-        "closing_df" in st.session_state
-        and st.session_state["closing_df"] is not None
-        and not st.session_state["closing_df"].empty
-    ):
-        saved_closing = save_daily_closing_checklist(st.session_state["closing_df"])
+    closing_df = st.session_state.get("closing_df")
+    if closing_df is not None and not closing_df.empty:
+        saved_closing = save_daily_closing_checklist(closing_df)
 
     if saved_snap and saved_closing:
         st.toast(toast_msg, icon="💾")
@@ -199,23 +187,13 @@ with st.sidebar:
     ):
         st.cache_data.clear()
         st.session_state["gcs_generations"] = {}
-        for key in [
-            "fleet_df",
-            "phones_df",
-            "drivers_df",
-            "scorecards_df",
-            "access_df",
-            "attendance_log_df",
-            "incidents_log_df",
-            "closing_df",
-        ]:
+        for key in list(STATE_LOADERS.keys()) + ["closing_df"]:
             st.session_state[key] = None
         st.toast("Cloud data refreshed!", icon="🔄")
         st.rerun()
 
     st.markdown("---")
 
-    # Live Active Roster Status Indicator
     current_roster = st.session_state.get("current_roster")
     if current_roster is not None and not current_roster.empty:
         st.success(
@@ -242,22 +220,23 @@ with st.sidebar:
             "Load Saved Roster Snapshot",
             options=["Select Snapshot..."] + snapshot_files,
         )
-        if selected_snapshot != "Select Snapshot...":
-            if st.button("🔄 Restore Roster Snapshot", use_container_width=True):
-                loaded_df = load_snapshot_file(selected_snapshot)
-                if not loaded_df.empty:
-                    update_live_roster(
-                        loaded_df,
-                        toast_msg=f"Loaded roster snapshot: {selected_snapshot}",
-                        source_label=selected_snapshot,
-                    )
-                    log_dispatch_action(
-                        f"Restored historical roster snapshot: {selected_snapshot}",
-                        username=st.session_state.get("user_name"),
-                    )
-                    st.rerun()
-                else:
-                    st.error("Could not load selected snapshot file.")
+        if selected_snapshot != "Select Snapshot..." and st.button(
+            "🔄 Restore Roster Snapshot", use_container_width=True
+        ):
+            loaded_df = load_snapshot_file(selected_snapshot)
+            if not loaded_df.empty:
+                update_live_roster(
+                    loaded_df,
+                    toast_msg=f"Loaded roster snapshot: {selected_snapshot}",
+                    source_label=selected_snapshot,
+                )
+                log_dispatch_action(
+                    f"Restored historical roster snapshot: {selected_snapshot}",
+                    username=st.session_state.get("user_name"),
+                )
+                st.rerun()
+            else:
+                st.error("Could not load selected snapshot file.")
     else:
         st.caption("No saved roster snapshots found in Cloud Storage.")
 
@@ -281,44 +260,27 @@ with hdr_right:
         unsafe_allow_html=True,
     )
 
-NAV_OPTIONS = [
-    "📋 Dispatch Roster",
-    "🚐 Fleet & Phones",
-    "👥 Drivers & Attendance",
-    "🚚 Rescues Log",
-    "🔑 Access Codes",
-    "📝 Closing Checklist",
-    "📅 Scheduling",
-    "📊 Scorecards",
-]
+VIEW_HANDLERS = {
+    "📋 Dispatch Roster": lambda: render_dispatch_roster_tab(cortex_file, update_live_roster),
+    "🚐 Fleet & Phones": render_fleet_tab,
+    "👥 Drivers & Attendance": render_driver_directory_tab,
+    "🚚 Rescues Log": render_rescues_tab,
+    "🔑 Access Codes": lambda: render_access_codes_tab(is_admin=True),
+    "📝 Closing Checklist": render_closing_checklist_tab,
+    "📅 Scheduling": render_scheduler_tab,
+    "📊 Scorecards": render_scorecards_tab,
+}
 
+NAV_OPTIONS = list(VIEW_HANDLERS.keys())
 active_view = st.segmented_control(
     "Workspace Navigation",
     options=NAV_OPTIONS,
     default=NAV_OPTIONS[0],
     label_visibility="collapsed",
     key="main_workspace_nav",
-)
-
-if not active_view:
-    active_view = NAV_OPTIONS[0]
+) or NAV_OPTIONS[0]
 
 st.markdown("---")
 
 # Render ONLY the active view to eliminate background GCS calls & lag
-if active_view == "📋 Dispatch Roster":
-    render_dispatch_roster_tab(cortex_file, update_live_roster)
-elif active_view == "🚐 Fleet & Phones":
-    render_fleet_tab()
-elif active_view == "👥 Drivers & Attendance":
-    render_driver_directory_tab()
-elif active_view == "🚚 Rescues Log":
-    render_rescues_tab()
-elif active_view == "🔑 Access Codes":
-    render_access_codes_tab(is_admin=True)
-elif active_view == "📝 Closing Checklist":
-    render_closing_checklist_tab()
-elif active_view == "📅 Scheduling":
-    render_scheduler_tab()
-elif active_view == "📊 Scorecards":
-    render_scorecards_tab()
+VIEW_HANDLERS[active_view]()
