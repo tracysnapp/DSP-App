@@ -18,7 +18,7 @@ from modules.constants import INFRACTION_TYPES
 from modules.fleet import process_driver_data
 from modules.schedule import calculate_driver_attendance_metrics
 from modules.utils import normalize_name
-from views.scheduler_view import get_current_amazon_week_info
+from modules.week_utils import get_current_amazon_week_info
 
 
 def _clean_cell(val) -> str:
@@ -36,18 +36,9 @@ def _clean_discord_id(val) -> str:
 
 
 def _compare_cortex_import(existing_df: pd.DataFrame, imported_df: pd.DataFrame) -> dict:
-    """
-    Compares a processed Cortex associate export against the existing Master Driver Directory
-    without modifying existing records. Returns categorized diff lists:
-      - new_drivers: present in Cortex, not in existing directory
-      - missing_drivers: ACTIVE/STANDBY in existing directory, absent from Cortex export
-      - changed_drivers: matched drivers with differences in Status, Transporter ID, Phone, or Hire Date
-      - unchanged_count: matched drivers with identical core fields
-    """
     exist = existing_df.copy() if existing_df is not None else pd.DataFrame()
     imp = imported_df.copy() if imported_df is not None else pd.DataFrame()
 
-    # Build lookup indexes for existing directory
     tid_to_exist_idx = {}
     norm_to_exist_idx = {}
     for idx, row in exist.iterrows():
@@ -62,7 +53,6 @@ def _compare_cortex_import(existing_df: pd.DataFrame, imported_df: pd.DataFrame)
     new_drivers = []
     changed_drivers = []
     unchanged_count = 0
-
     compare_fields = ["Status", "Transporter ID", "Phone Number", "Hire Date"]
 
     for _, i_row in imp.iterrows():
@@ -78,7 +68,6 @@ def _compare_cortex_import(existing_df: pd.DataFrame, imported_df: pd.DataFrame)
         elif imp_norm and imp_norm in norm_to_exist_idx:
             matched_idx = norm_to_exist_idx[imp_norm]
         else:
-            # Fuzzy fallback for minor spelling differences
             for k_norm, e_idx in norm_to_exist_idx.items():
                 if e_idx in matched_exist_indices:
                     continue
@@ -116,7 +105,6 @@ def _compare_cortex_import(existing_df: pd.DataFrame, imported_df: pd.DataFrame)
                 old_val = _clean_cell(e_row.get(fld, ""))
                 new_val = _clean_cell(i_row.get(fld, ""))
 
-                # Normalize phone digits for comparison so formatting differences don't false-trigger
                 if fld == "Phone Number":
                     old_cmp = re.sub(r"\D", "", old_val)
                     new_cmp = re.sub(r"\D", "", new_val)
@@ -127,7 +115,6 @@ def _compare_cortex_import(existing_df: pd.DataFrame, imported_df: pd.DataFrame)
                     old_cmp = old_val.lower()
                     new_cmp = new_val.lower()
 
-                # Only flag a change if Cortex provides a non-empty value that differs
                 if new_cmp and old_cmp != new_cmp:
                     diffs.append(f"{fld}: '{old_val or 'Blank'}' → '{new_val}'")
                     updates_payload[fld] = new_val
@@ -147,7 +134,6 @@ def _compare_cortex_import(existing_df: pd.DataFrame, imported_df: pd.DataFrame)
             else:
                 unchanged_count += 1
 
-    # Detect active/standby drivers in existing directory who were NOT in the Cortex export
     missing_drivers = []
     for idx, e_row in exist.iterrows():
         if idx in matched_exist_indices:
@@ -181,18 +167,15 @@ def render_driver_directory_tab():
         drivers_df = load_local_drivers()
         st.session_state["drivers_df"] = drivers_df
 
-    # Ensure Discord columns exist and stay as strings (prevents scientific notation)
     for col in ["Discord_ID", "Scorecard_Thread_ID"]:
         if col not in drivers_df.columns:
             drivers_df[col] = ""
         else:
             drivers_df[col] = drivers_df[col].apply(_clean_discord_id)
 
-    # Always pull fresh from cached loader so logs created in Dispatch Roster appear immediately
     att_log_df = load_local_attendance_log()
     st.session_state["attendance_log_df"] = att_log_df
 
-    # KPI Calculations
     total_drivers = len(drivers_df) if drivers_df is not None else 0
     active_cnt = (
         len(drivers_df[drivers_df["Status"].astype(str).str.upper() == "ACTIVE"])
@@ -250,9 +233,6 @@ def render_driver_directory_tab():
     if not sub_nav:
         sub_nav = "📇 Master Driver Roster"
 
-    # ---------------------------------------------------------
-    # 1. MASTER DRIVER DIRECTORY
-    # ---------------------------------------------------------
     if sub_nav == "📇 Master Driver Roster":
         hdr_l, hdr_r = st.columns([3, 1])
         with hdr_l:
@@ -275,9 +255,7 @@ def render_driver_directory_tab():
                     .lower()
                 )
         with hdr_r:
-            st.markdown(
-                "<div style='padding-top: 1.5rem;'></div>", unsafe_allow_html=True
-            )
+            st.markdown("<div style='padding-top: 1.5rem;'></div>", unsafe_allow_html=True)
             save_drivers_btn = st.button(
                 "💾 Save Directory",
                 type="primary",
@@ -285,9 +263,6 @@ def render_driver_directory_tab():
                 key="save_drivers_top_btn",
             )
 
-        # -----------------------------------------------------
-        # ADD NEW DRIVER FORM
-        # -----------------------------------------------------
         with st.expander("➕ Add New Driver", expanded=False):
             with st.form("add_new_driver_form", clear_on_submit=True):
                 ad1, ad2, ad3 = st.columns(3)
@@ -325,13 +300,11 @@ def render_driver_directory_tab():
                         placeholder="18-19 digit numeric Discord User ID",
                     )
 
-                add_submit = st.form_submit_button(
+                if st.form_submit_button(
                     "➕ Add Driver to Directory",
                     type="primary",
                     use_container_width=True,
-                )
-
-                if add_submit:
+                ):
                     clean_name = new_name.strip()
                     clean_tid = new_tid.strip()
                     clean_discord = _clean_discord_id(new_discord_id)
@@ -399,9 +372,6 @@ def render_driver_directory_tab():
                             else:
                                 st.error("Failed to save new driver to storage.")
 
-        # -----------------------------------------------------
-        # CORTEX ASSOCIATE ROSTER IMPORT & RECONCILIATION
-        # -----------------------------------------------------
         has_staged_diff = "cortex_import_diff" in st.session_state
         with st.expander(
             "📤 Import Cortex Associate Roster (Compare & Reconcile)",
@@ -420,9 +390,7 @@ def render_driver_directory_tab():
                     key="drivers_file_up",
                 )
             with up_col2:
-                st.markdown(
-                    "<div style='padding-top: 1.75rem;'></div>", unsafe_allow_html=True
-                )
+                st.markdown("<div style='padding-top: 1.75rem;'></div>", unsafe_allow_html=True)
                 compare_btn = st.button(
                     "🔍 Compare to Directory",
                     type="primary",
@@ -468,7 +436,6 @@ def render_driver_directory_tab():
                         del st.session_state["cortex_import_diff"]
                         st.rerun()
                 else:
-                    # 1. NEW DRIVERS SECTION
                     if new_list:
                         st.markdown("##### 🆕 New Drivers Found in Cortex")
                         new_staging_df = pd.DataFrame(new_list)
@@ -482,18 +449,10 @@ def render_driver_directory_tab():
                                     width="medium",
                                     required=True,
                                 ),
-                                "Driver Name": st.column_config.TextColumn(
-                                    "Driver Name", disabled=True
-                                ),
-                                "Transporter ID": st.column_config.TextColumn(
-                                    "Transporter ID", disabled=True
-                                ),
-                                "Phone Number": st.column_config.TextColumn(
-                                    "Phone Number", disabled=True
-                                ),
-                                "Status": st.column_config.TextColumn(
-                                    "Status", disabled=True
-                                ),
+                                "Driver Name": st.column_config.TextColumn("Driver Name", disabled=True),
+                                "Transporter ID": st.column_config.TextColumn("Transporter ID", disabled=True),
+                                "Phone Number": st.column_config.TextColumn("Phone Number", disabled=True),
+                                "Status": st.column_config.TextColumn("Status", disabled=True),
                                 "Role": st.column_config.SelectboxColumn(
                                     "Role",
                                     options=[
@@ -504,9 +463,7 @@ def render_driver_directory_tab():
                                         "Operations Manager",
                                     ],
                                 ),
-                                "Hire Date": st.column_config.TextColumn(
-                                    "Hire Date", disabled=True
-                                ),
+                                "Hire Date": st.column_config.TextColumn("Hire Date", disabled=True),
                             },
                             hide_index=True,
                             use_container_width=True,
@@ -515,18 +472,13 @@ def render_driver_directory_tab():
                     else:
                         edited_new_df = pd.DataFrame()
 
-                    # 2. DRIVERS MISSING FROM CORTEX EXPORT (POTENTIAL INACTIVATIONS)
                     if missing_list:
-                        st.markdown(
-                            "##### ⚠️ Active / Standby Drivers Missing from Cortex Export"
-                        )
+                        st.markdown("##### ⚠️ Active / Standby Drivers Missing from Cortex Export")
                         st.caption(
                             "These drivers are in your directory as Active/Standby, but did"
                             " not appear in the Cortex file."
                         )
-                        miss_staging_df = pd.DataFrame(missing_list).drop(
-                            columns=["exist_idx"]
-                        )
+                        miss_staging_df = pd.DataFrame(missing_list).drop(columns=["exist_idx"])
                         miss_staging_df.insert(0, "Action", "Set Status -> INACTIVE")
                         edited_miss_df = st.data_editor(
                             miss_staging_df,
@@ -541,18 +493,10 @@ def render_driver_directory_tab():
                                     width="medium",
                                     required=True,
                                 ),
-                                "Driver Name": st.column_config.TextColumn(
-                                    "Driver Name", disabled=True
-                                ),
-                                "Transporter ID": st.column_config.TextColumn(
-                                    "Transporter ID", disabled=True
-                                ),
-                                "Role": st.column_config.TextColumn(
-                                    "Role", disabled=True
-                                ),
-                                "Current Status": st.column_config.TextColumn(
-                                    "Current Status", disabled=True
-                                ),
+                                "Driver Name": st.column_config.TextColumn("Driver Name", disabled=True),
+                                "Transporter ID": st.column_config.TextColumn("Transporter ID", disabled=True),
+                                "Role": st.column_config.TextColumn("Role", disabled=True),
+                                "Current Status": st.column_config.TextColumn("Current Status", disabled=True),
                             },
                             hide_index=True,
                             use_container_width=True,
@@ -561,7 +505,6 @@ def render_driver_directory_tab():
                     else:
                         edited_miss_df = pd.DataFrame()
 
-                    # 3. EXISTING DRIVERS WITH FIELD / STATUS CHANGES
                     if changed_list:
                         st.markdown("##### 🔄 Existing Drivers with Updated Fields")
                         st.caption(
@@ -585,25 +528,14 @@ def render_driver_directory_tab():
                             column_config={
                                 "Action": st.column_config.SelectboxColumn(
                                     "Action",
-                                    options=[
-                                        "Accept Cortex Updates",
-                                        "Keep Existing Values",
-                                    ],
+                                    options=["Accept Cortex Updates", "Keep Existing Values"],
                                     width="medium",
                                     required=True,
                                 ),
-                                "Driver Name": st.column_config.TextColumn(
-                                    "Driver Name", disabled=True
-                                ),
-                                "Current Status": st.column_config.TextColumn(
-                                    "Current Status", disabled=True
-                                ),
-                                "Cortex Status": st.column_config.TextColumn(
-                                    "Cortex Status", disabled=True
-                                ),
-                                "Detected Changes": st.column_config.TextColumn(
-                                    "Detected Changes", disabled=True, width="large"
-                                ),
+                                "Driver Name": st.column_config.TextColumn("Driver Name", disabled=True),
+                                "Current Status": st.column_config.TextColumn("Current Status", disabled=True),
+                                "Cortex Status": st.column_config.TextColumn("Cortex Status", disabled=True),
+                                "Detected Changes": st.column_config.TextColumn("Detected Changes", disabled=True, width="large"),
                             },
                             hide_index=True,
                             use_container_width=True,
@@ -639,7 +571,6 @@ def render_driver_directory_tab():
                         standby_upd_cnt = 0
                         field_upd_cnt = 0
 
-                        # Apply missing-driver status decisions
                         if not edited_miss_df.empty:
                             for i, m_item in enumerate(missing_list):
                                 chosen_act = str(edited_miss_df.iloc[i]["Action"])
@@ -651,26 +582,21 @@ def render_driver_directory_tab():
                                     reconciled_df.at[e_idx, "Status"] = "STANDBY"
                                     standby_upd_cnt += 1
 
-                        # Apply field/status updates for matched drivers
                         if not edited_chg_df.empty:
                             for i, c_item in enumerate(changed_list):
                                 chosen_act = str(edited_chg_df.iloc[i]["Action"])
                                 if chosen_act == "Accept Cortex Updates":
                                     e_idx = c_item["exist_idx"]
-                                    for col_name, new_val in c_item[
-                                        "updates_payload"
-                                    ].items():
+                                    for col_name, new_val in c_item["updates_payload"].items():
                                         if col_name in reconciled_df.columns:
                                             reconciled_df.at[e_idx, col_name] = new_val
                                     field_upd_cnt += 1
 
-                        # Append approved new drivers
                         if not edited_new_df.empty:
                             rows_to_add = []
                             for _, n_row in edited_new_df.iterrows():
                                 if str(n_row["Action"]) == "Add to Directory":
-                                    row_dict = n_row.drop(labels=["Action"]).to_dict()
-                                    rows_to_add.append(row_dict)
+                                    rows_to_add.append(n_row.drop(labels=["Action"]).to_dict())
                                     added_cnt += 1
                             if rows_to_add:
                                 reconciled_df = pd.concat(
@@ -711,9 +637,7 @@ def render_driver_directory_tab():
 
         driver_col_config = {
             "Driver Name": st.column_config.TextColumn("Driver Name", width="medium"),
-            "Transporter ID": st.column_config.TextColumn(
-                "Transporter ID", width="medium"
-            ),
+            "Transporter ID": st.column_config.TextColumn("Transporter ID", width="medium"),
             "Phone Number": st.column_config.TextColumn("Phone Number", width="medium"),
             "Status": st.column_config.SelectboxColumn(
                 "Status",
@@ -773,9 +697,7 @@ def render_driver_directory_tab():
                     m = (
                         (full_drivers["Transporter ID"].astype(str).str.strip() == tid)
                         if tid
-                        else (
-                            full_drivers["Driver Name"].astype(str).str.strip() == dname
-                        )
+                        else (full_drivers["Driver Name"].astype(str).str.strip() == dname)
                     )
                     if m.any():
                         for col in edited_drivers.columns:
@@ -794,9 +716,6 @@ def render_driver_directory_tab():
             else:
                 st.error("Failed to save driver directory to storage.")
 
-    # ---------------------------------------------------------
-    # 2. ATTENDANCE & PUNCTUALITY LOG
-    # ---------------------------------------------------------
     elif sub_nav == "⏱️ Attendance & Punctuality Log":
         active_names = []
         if drivers_df is not None and not drivers_df.empty:
@@ -815,9 +734,7 @@ def render_driver_directory_tab():
                         else st.text_input("Driver Name")
                     )
                 with ac2:
-                    att_type = st.selectbox(
-                        "Infraction Type", options=INFRACTION_TYPES
-                    )
+                    att_type = st.selectbox("Infraction Type", options=INFRACTION_TYPES)
                 with ac3:
                     att_date = st.date_input("Date", value=today)
 
