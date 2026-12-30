@@ -159,7 +159,6 @@ def _compute_1730_roster_plan(
             for dh in day_headers
             if dh != target_day_header and str(row.get(dh, "")).strip() in WORK_CODES
         )
-        needs_min_shifts = 1 if other_shifts < 2 else 0
 
         b_info = bounce_history.get(norm_nm, {})
         consec_cuts = int(b_info.get("consecutive_cuts", 0))
@@ -180,8 +179,6 @@ def _compute_1730_roster_plan(
             reasons.append("ORE Driver-Trainer Ride-Along")
         if is_locked:
             reasons.append("Locked Standing Rule")
-        if needs_min_shifts:
-            reasons.append(f"Protects 2-Day Min ({other_shifts} other shifts)")
         if is_bounce_protected:
             reasons.append(f"Protected: {consec_cuts}x Consecutive Non-Route")
         elif bounce_boost > 0 and consec_cuts == 1:
@@ -199,7 +196,6 @@ def _compute_1730_roster_plan(
             "30d Att Penalty": att_pen,
             "Effective Score": effective_score,
             "_is_locked": 1 if (is_locked or curr_code == "ORE") else 0,
-            "_needs_min": needs_min_shifts,
             "_bounce_prot": 1 if is_bounce_protected else 0,
             "Priority Reason": ", ".join(reasons) if reasons else "Performance Rank",
         }
@@ -219,13 +215,12 @@ def _compute_1730_roster_plan(
         cand_df = cand_df.sort_values(
             by=[
                 "_is_locked",
-                "_needs_min",
                 "_bounce_prot",
                 "Effective Score",
                 "Other Shifts",
                 "Driver Name",
             ],
-            ascending=[False, False, False, False, True, True],
+            ascending=[False, False, False, True, True],
         ).reset_index(drop=True)
 
         wave_slot_assignments = [
