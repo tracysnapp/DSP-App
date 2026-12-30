@@ -81,13 +81,13 @@ def _render_brand_header(subtitle: str = ""):
             "<div style='display:flex;align-items:center;gap:0.75rem;margin-bottom:0.25rem;'>"
             f"<img src='{JNAL_LOGO_B64}' style='height:44px;width:auto;object-fit:contain;' alt='JNA Logo' />"
             "<div style='display:flex;flex-direction:column;justify-content:center;'>"
-            "<div style='font-size:1.65rem;font-weight:700;line-height:1.25;'>JNA Operations Command Center</div>"
+            "<div style='font-size:1.65rem;font-weight:700;line-height:1.25;'>JNA Logistics Command Center</div>"
             f"{sub_html}"
             "</div></div>"
         )
         st.markdown(html, unsafe_allow_html=True)
     else:
-        st.markdown("## 🚛 JNA Operations Command Center")
+        st.markdown("## 🚛 JNA Logistics Command Center")
         if subtitle:
             st.caption(subtitle)
 
