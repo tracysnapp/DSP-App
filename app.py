@@ -23,6 +23,7 @@ from engine import (
     verify_access_pin,
 )
 from modules.roster import update_closing_checklist_assignments
+from modules.utils import get_jnal_logo_base64, get_jnal_logo_path
 from views.access_codes import render_access_codes_tab
 from views.closing_checklist import render_closing_checklist_tab
 from views.dispatch_roster import render_dispatch_roster_tab
@@ -42,10 +43,13 @@ STATE_LOADERS = {
     "incidents_log_df": load_local_incidents_log,
 }
 
+JNAL_LOGO_PATH = get_jnal_logo_path()
+JNAL_LOGO_B64 = get_jnal_logo_base64()
+
 # Page Configuration
 st.set_page_config(
     page_title="JNA Command Center",
-    page_icon="🚛",
+    page_icon=JNAL_LOGO_PATH if JNAL_LOGO_PATH else "🚛",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -65,6 +69,32 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+
+def _render_brand_header(subtitle: str = ""):
+    if JNAL_LOGO_B64:
+        sub_html = (
+            f"<div style='color: gray; font-size: 0.9rem;'>{subtitle}</div>"
+            if subtitle
+            else ""
+        )
+        st.markdown(
+            f"""
+            <div style="display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.25rem;">
+                <img src="{JNAL_LOGO_B64}" style="height: 44px; width: auto; object-fit: contain;" alt="JNA Logo" />
+                <div>
+                    <div style="font-size: 1.65rem; font-weight: 700; line-height: 1.2;">JNA Operations Command Center</div>
+                    {sub_html}
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown("## 🚛 JNA Operations Command Center")
+        if subtitle:
+            st.caption(subtitle)
+
+
 # ---------------------------------------------------------
 # SESSION ACCESS GATE (OPTIONAL PIN OR FULL LOGIN VIA ENV)
 # ---------------------------------------------------------
@@ -73,8 +103,7 @@ if "authenticated" not in st.session_state:
 
 if not st.session_state["authenticated"]:
     if REQUIRE_LOGIN:
-        st.markdown("## 🚛 JNA Operations Command Center")
-        st.caption("Station DDK6 • Authorized Personnel Only")
+        _render_brand_header("Station DDK6 • Authorized Personnel Only")
         with st.form("login_form", clear_on_submit=False):
             u_in = st.text_input("Username")
             p_in = st.text_input("Password", type="password")
@@ -89,8 +118,7 @@ if not st.session_state["authenticated"]:
                     st.error("Invalid username or password.")
         st.stop()
     elif APP_ACCESS_PIN:
-        st.markdown("## 🚛 JNA Operations Command Center")
-        st.caption("Station DDK6 • Enter Command Desk PIN")
+        _render_brand_header("Station DDK6 • Enter Command Desk PIN")
         with st.form("pin_gate_form", clear_on_submit=True):
             pin_in = st.text_input("Access PIN", type="password", max_chars=20)
             if st.form_submit_button("Unlock Workspace", use_container_width=True):
@@ -174,7 +202,10 @@ def update_live_roster(
 # SIDEBAR CONTROL PANEL
 # ---------------------------------------------------------
 with st.sidebar:
-    st.title("🚛 JNA Command Desk")
+    if JNAL_LOGO_PATH:
+        st.image(JNAL_LOGO_PATH, use_container_width=True)
+    else:
+        st.title("🚛 JNA Command Desk")
     st.caption(
         f"Active Session: **{st.session_state.get('user_name', 'Operations Manager')}**"
         f" ({st.session_state.get('user_role', 'Admin')})"
@@ -251,11 +282,11 @@ with st.sidebar:
 # ---------------------------------------------------------
 hdr_left, hdr_right = st.columns([3, 1])
 with hdr_left:
-    st.markdown("## 🚛 JNA Operations Command Center")
+    _render_brand_header()
 with hdr_right:
     today_str = get_local_today().strftime("%a, %b %d, %Y")
     st.markdown(
-        f"<div style='text-align: right; padding-top: 0.75rem; color: gray;'>"
+        f"<div style='text-align: right; padding-top: 0.9rem; color: gray;'>"
         f"<strong>Station DDK6</strong> &bull; {today_str}</div>",
         unsafe_allow_html=True,
     )
