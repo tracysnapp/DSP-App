@@ -42,7 +42,7 @@ def _get_recorded_generation(blob_path: str):
         return None
 
 
-def read_gcs_dataframe(blob_path: str) -> pd.DataFrame:
+def read_gcs_dataframe(blob_path: str, dtype=None) -> pd.DataFrame:
     try:
         bucket = get_gcs_bucket()
         blob = bucket.blob(blob_path)
@@ -55,8 +55,8 @@ def read_gcs_dataframe(blob_path: str) -> pd.DataFrame:
         content = blob.download_as_bytes()
         buffer = io.BytesIO(content)
         if blob_path.endswith((".xlsx", ".xls")):
-            return pd.read_excel(buffer)
-        return pd.read_csv(buffer)
+            return pd.read_excel(buffer, dtype=dtype)
+        return pd.read_csv(buffer, dtype=dtype)
     except Exception as e:
         print(f"Error reading {blob_path} from GCS: {e}")
         return pd.DataFrame()
@@ -160,16 +160,16 @@ def safe_save_dataframe(
         return False
 
 
-def load_dataframe_auto(file_path: str) -> pd.DataFrame:
+def load_dataframe_auto(file_path: str, dtype=None) -> pd.DataFrame:
     if STORAGE_MODE == "CLOUD":
-        return read_gcs_dataframe(file_path)
+        return read_gcs_dataframe(file_path, dtype=dtype)
 
     if os.path.exists(file_path):
         try:
             return (
-                pd.read_excel(file_path)
+                pd.read_excel(file_path, dtype=dtype)
                 if file_path.endswith((".xlsx", ".xls"))
-                else pd.read_csv(file_path)
+                else pd.read_csv(file_path, dtype=dtype)
             )
         except Exception as e:
             print(f"Error reading local file {file_path}: {e}")
