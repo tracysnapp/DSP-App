@@ -12,6 +12,7 @@ from engine import (
     HISTORY_DIR,
 )
 from modules.fleet import (
+    _clean_id_str,
     find_matching_phone,
     process_fleet_data,
     process_phone_data,
@@ -504,15 +505,22 @@ def run_auto_assignment(
             by="priority_rank", ascending=True
         ).reset_index(drop=True)
 
+    # Strictly ACTIVE phones only for auto-rostering
     phone_map = {}
     if phones_df is not None and not phones_df.empty:
         p_clean = process_phone_data(phones_df)
         active_p = (
-            p_clean[~p_clean["status_clean"].isin(["INACTIVE", "RETIRED", "DELETED"])]
+            p_clean[p_clean["status_clean"].astype(str).str.upper() == "ACTIVE"]
             if "status_clean" in p_clean.columns
             else p_clean
         )
-        phone_map = dict(zip(active_p["device_clean"], active_p["number_clean"]))
+        phone_map = {
+            _clean_id_str(row["device_clean"]): _clean_id_str(row["number_clean"])
+            for _, row in active_p.iterrows()
+            if _clean_id_str(row["device_clean"])
+        }
+
+    used_phone_ids = set()
 
     FALLBACK_HIERARCHY = {
         "EXTRA LARGE": ["XL", "L", "M"],
@@ -578,9 +586,7 @@ def run_auto_assignment(
 
         if matched_van is not None:
             bumper_raw = matched_van.get("Van Bumper", matched_van.get("vehicleName", "UNNAMED"))
-            bumper_no = str(bumper_raw).strip()
-            if bumper_no.endswith(".0"):
-                bumper_no = bumper_no[:-2]
+            bumper_no = _clean_id_str(bumper_raw) or "UNNAMED"
             selected_st = str(matched_van.get(st_bracket_col, matched_code_used)).strip()
             chosen_vin = str(matched_van.get(vin_col, "")).strip()
 
@@ -598,11 +604,12 @@ def run_auto_assignment(
             selected_st = "N/A"
             remarks = f"NO VANS AVAILABLE ({short_req_type})"
 
-        assigned_phone, phone_number = (
-            find_matching_phone(bumper_no, phone_map)
-            if bumper_no != "UNASSIGNED"
-            else ("", "")
-        )
+        assigned_phone, phone_number = "", ""
+        if bumper_no != "UNASSIGNED":
+            pid, pnum = find_matching_phone(bumper_no, phone_map)
+            if pid and pid not in used_phone_ids:
+                assigned_phone, phone_number = pid, pnum
+                used_phone_ids.add(pid)
 
         try:
             dep_dt = pd.to_datetime(dep_time_raw, format="mixed", errors="coerce")
