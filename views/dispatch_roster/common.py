@@ -7,6 +7,7 @@ from engine import (
     load_local_attendance_log,
     load_local_schedule,
 )
+from modules.fleet import _clean_id_str
 from modules.roster import get_prioritized_reserve_drivers
 from modules.week_utils import get_current_amazon_week_info
 
@@ -44,15 +45,19 @@ def get_fleet_cols(df: pd.DataFrame):
 
 
 def get_active_phone_map(phones_df: pd.DataFrame) -> dict:
-    """Returns {device_clean: number_clean} for active phones only."""
+    """Returns {device_clean: number_clean} strictly for ACTIVE phones with .0 artifacts stripped."""
     if phones_df is None or phones_df.empty:
         return {}
     p_active = (
-        phones_df[~phones_df["status_clean"].isin(["INACTIVE", "RETIRED", "DELETED"])]
+        phones_df[phones_df["status_clean"].astype(str).str.upper() == "ACTIVE"]
         if "status_clean" in phones_df.columns
         else phones_df
     )
-    return dict(zip(p_active["device_clean"], p_active["number_clean"]))
+    return {
+        _clean_id_str(row["device_clean"]): _clean_id_str(row["number_clean"])
+        for _, row in p_active.iterrows()
+        if _clean_id_str(row["device_clean"])
+    }
 
 
 def format_van_with_recency_and_size(van_bumper, fleet_df, last_driven_map):
