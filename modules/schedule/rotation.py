@@ -161,6 +161,119 @@ def _ordered_candidate_day_indices(
     return sorted(base_indices, key=_day_sort_key, reverse=True)
 
 
+def find_locked_day_score_warnings(
+    schedule_df,
+    day_headers,
+    expected_routes_dict,
+    drivers_df=None,
+    standing_rules_dict=None,
+    attendance_log_df=None,
+):
+    """
+    Identifies drivers holding a route slot via a Locked Standing Rule (fixed day or quota)
+    who would have fallen below the day's buffered route cap (+20%) based on merit score alone.
+    """
+    if schedule_df is None or schedule_df.empty or not day_headers:
+        return []
+
+    norm_rules = normalize_standing_rules(standing_rules_dict)
+    if not norm_rules:
+        return []
+
+    att_penalties = _compute_attendance_penalty_map(attendance_log_df)
+
+    ref_start_date = None
+    try:
+        ref_start_date = pd.to_datetime(day_headers[0], format="%a %d %b", errors="coerce").date()
+    except Exception:
+        ref_start_date = None
+    bounce_history = get_driver_bounce_back_history(
+        target_date=ref_start_date if ref_start_date else get_local_now().date(),
+        attendance_log_df=attendance_log_df,
+    )
+
+    score_map = {}
+    if drivers_df is not None and not drivers_df.empty and "Driver Name" in drivers_df.columns:
+        s_col = next((c for c in drivers_df.columns if "score" in c.lower() or "rank" in c.lower()), None)
+        if s_col:
+            for _, r in drivers_df.iterrows():
+                dn = str(r.get("Driver Name", "")).strip().lower()
+                try:
+                    score_map[dn] = float(r.get(s_col, 100.0))
+                except Exception:
+                    score_map[dn] = 100.0
+
+    def _effective_score(raw_name):
+        dn = str(raw_name).strip().lower()
+        base_sc = score_map.get(dn, 100.0)
+        b_info = bounce_history.get(_normalize_person_name(dn), {})
+        b_boost = float(b_info.get("boost_points", 0.0)) + (1000.0 if b_info.get("is_protected") else 0.0)
+        return round(base_sc - att_penalties.get(dn, 0.0) + b_boost, 1)
+
+    buffered_targets = {
+        dh: (
+            int(math.ceil(expected_routes_dict.get(dh, 0) * 1.20))
+            if expected_routes_dict.get(dh, 0) > 0
+            else 0
+        )
+        for dh in day_headers
+    }
+
+    route_driver_shifts = list(ROUTE_DRIVER_SHIFTS)
+    warnings = []
+
+    for dh in day_headers:
+        cap = buffered_targets.get(dh, 0)
+        if cap <= 0:
+            continue
+        d_prefix = dh.split()[0]
+
+        day_candidates = []
+        for _, row in schedule_df.iterrows():
+            d_name = str(row.get("Driver Name", "")).strip()
+            if not d_name:
+                continue
+            val = str(row.get(dh, "")).strip()
+            if val not in route_driver_shifts:
+                continue
+
+            c_info = get_driver_rule_constraints(norm_rules, d_name.lower())
+            is_fixed_locked = d_prefix in c_info["fixed_shifts"] and c_info["fixed_shifts"][d_prefix] == val
+            quota_shifts = {q["shift"] for q in c_info["quota_rules"]}
+            is_quota_locked = val in quota_shifts
+
+            day_candidates.append(
+                {
+                    "driver_name": d_name,
+                    "shift": val,
+                    "score": _effective_score(d_name),
+                    "is_locked": is_fixed_locked or is_quota_locked,
+                }
+            )
+
+        if len(day_candidates) <= cap:
+            continue
+
+        day_candidates.sort(key=lambda x: (-x["score"], x["driver_name"]))
+        cutoff_score = day_candidates[cap - 1]["score"]
+
+        for rank_idx, entry in enumerate(day_candidates, start=1):
+            if rank_idx > cap and entry["is_locked"]:
+                warnings.append(
+                    {
+                        "driver_name": entry["driver_name"],
+                        "day": dh,
+                        "shift": entry["shift"],
+                        "rank": rank_idx,
+                        "cap": cap,
+                        "score": entry["score"],
+                        "cutoff_score": cutoff_score,
+                    }
+                )
+
+    return warnings
+
+
 def auto_generate_pattern_weekly_schedule(
     schedule_df,
     day_headers,
