@@ -161,6 +161,8 @@ def format_private_driver_scorecard_message(
     avg_sph = pd.to_numeric(row.get("Avg_SPH"), errors="coerce")
     avg_ot = pd.to_numeric(row.get("Avg_Overtime_Min"), errors="coerce")
     avg_stem = pd.to_numeric(row.get("Avg_Outbound_Stem_Diff_Min"), errors="coerce")
+    avg_dep = pd.to_numeric(row.get("Avg_Dep_Diff_Min"), errors="coerce")
+    pace_bonus = float(pd.to_numeric(row.get("Pace_Bonus", 0), errors="coerce") or 0.0)
     if pd.notna(avg_sph) or pd.notna(avg_ot) or pd.notna(avg_stem):
         pace_parts = []
         if pd.notna(avg_sph):
@@ -169,6 +171,8 @@ def format_private_driver_scorecard_message(
             pace_parts.append(f"Ahead/Behind: **{avg_ot:+.0f} min**")
         if pd.notna(avg_stem):
             pace_parts.append(f"Outbound Stem Diff: **{avg_stem:+.0f} min**")
+        if pace_bonus > 0:
+            pace_parts.append(f"Bonus: **+{pace_bonus:.1f} pt**")
         lines.append("• **Pace Summary:** " + " | ".join(pace_parts))
 
     coaching_items = []
@@ -204,6 +208,18 @@ def format_private_driver_scorecard_message(
     if dvic_cnt > 0:
         lbl = "rushed inspection" if dvic_cnt == 1 else "rushed inspections"
         coaching_items.append(f"• **DVIC Pre-Trip Inspections:** {dvic_cnt} {lbl} (< 90s)")
+
+    pace_pen = float(pd.to_numeric(row.get("Pace_Penalty", 0), errors="coerce") or 0.0)
+    if pace_pen > 0:
+        pace_reasons = []
+        if pd.notna(avg_ot) and avg_ot > 15.0:
+            pace_reasons.append(f"avg **{avg_ot:+.0f} min** behind schedule")
+        if pd.notna(avg_stem):
+            station_delay = max(0.0, float(avg_dep)) if pd.notna(avg_dep) else 0.0
+            if (float(avg_stem) - station_delay) > 10.0:
+                pace_reasons.append(f"slow roll-out (**{float(avg_stem) - station_delay:+.0f} min** over planned stem)")
+        detail = " | ".join(pace_reasons) if pace_reasons else "pace / stem variance"
+        coaching_items.append(f"• **Route Pace & Roll-Out (-{pace_pen:.1f} pt):** {detail}")
 
     if times_rescued > 0:
         lbl = "time" if times_rescued == 1 else "times"
