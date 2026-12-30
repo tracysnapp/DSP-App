@@ -1,5 +1,6 @@
 import datetime
 import hashlib
+import io
 import math
 
 import pandas as pd
@@ -324,6 +325,172 @@ def _sync_1730_plan_rows(plan_df: pd.DataFrame, wave_specs: list, wave_to_show: 
             synced.at[idx_p, "Wave Time"] = ""
             synced.at[idx_p, "Show Time"] = ""
     return synced
+
+
+def _generate_merit_list_pdf(plan_df: pd.DataFrame, target_date_obj: datetime.date) -> bytes:
+    """
+    Generates a management Merit List PDF matching the manual layout:
+      Columns: Rank | Driver Name | Current Status | Proposed Shift | Wave Time | Show Time
+      Sorting:
+        1. Assigned Waves (ORE -> ORE - Rider -> Driver) ordered by Wave Time, then Rank
+        2. Sweepers (Wave Time blank) ordered by Rank
+        3. Helpers / On-Call / Standby (Wave Time blank) ordered by Rank
+    """
+    try:
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import letter
+        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+        from reportlab.lib.units import inch
+        from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    except ImportError as exc:
+        raise ImportError(
+            "PDF export requires `reportlab`. Install it via `pip install reportlab`."
+        ) from exc
+
+    pdf_df = plan_df.copy()
+    # Exclude explicitly released/off rows if any
+    pdf_df = pdf_df[pdf_df["Proposed Shift"].astype(str).str.strip().str.upper() != "OFF"].copy()
+
+    def _group_order(shift_val: str) -> int:
+        s = str(shift_val).strip().upper()
+        if s in ["ORE", "ORE - RIDER", "DRIVER"]:
+            return 0
+        if s == "SWEEPER":
+            return 1
+        if s == "HELPER":
+            return 2
+        if s in ["ON-CALL", "ON CALL", "STANDBY"]:
+            return 3
+        return 4
+
+    def _wave_role_order(shift_val: str) -> int:
+        s = str(shift_val).strip().upper()
+        if s == "ORE":
+            return 0
+        if s == "ORE - RIDER":
+            return 1
+        if s == "DRIVER":
+            return 2
+        return 3
+
+    def _wave_dt_key(wave_str: str):
+        dt = pd.to_datetime(str(wave_str).strip(), format="%I:%M %p", errors="coerce")
+        if pd.isna(dt):
+            return pd.Timestamp.max
+        return dt
+
+    pdf_df["_grp"] = pdf_df["Proposed Shift"].apply(_group_order)
+    pdf_df["_w_dt"] = pdf_df.apply(
+        lambda r: _wave_dt_key(r["Wave Time"]) if r["_grp"] == 0 else pd.Timestamp.max,
+        axis=1,
+    )
+    pdf_df["_w_role"] = pdf_df["Proposed Shift"].apply(_wave_role_order)
+    pdf_df["_rank_num"] = pd.to_numeric(pdf_df["Rank"], errors="coerce").fillna(9999)
+
+    pdf_df = pdf_df.sort_values(
+        by=["_grp", "_w_dt", "_w_role", "_rank_num", "Driver Name"],
+        ascending=[True, True, True, True, True],
+    ).reset_index(drop=True)
+
+    # Format display rows (blank out Wave Time for Sweepers / Helpers / On-Call)
+    headers = ["Rank", "Driver Name", "Current Status", "Proposed Shift", "Wave Time", "Show Time"]
+    table_data = [headers]
+    group_divider_rows = []
+    prev_grp_key = None
+
+    for i, r in pdf_df.iterrows():
+        grp = int(r["_grp"])
+        wave_display = str(r.get("Wave Time", "")).strip() if grp == 0 else ""
+        show_display = str(r.get("Show Time", "")).strip()
+        rank_display = str(int(r["_rank_num"])) if pd.notna(r["_rank_num"]) and r["_rank_num"] < 9999 else ""
+
+        curr_grp_key = (grp, wave_display if grp == 0 else "")
+        if prev_grp_key is not None and curr_grp_key != prev_grp_key:
+            group_divider_rows.append(i + 1)  # +1 for header row offset
+        prev_grp_key = curr_grp_key
+
+        table_data.append(
+            [
+                rank_display,
+                str(r.get("Driver Name", "")).strip(),
+                str(r.get("Current Status", "")).strip(),
+                str(r.get("Proposed Shift", "")).strip(),
+                wave_display,
+                show_display,
+            ]
+        )
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=letter,
+        leftMargin=0.45 * inch,
+        rightMargin=0.45 * inch,
+        topMargin=0.4 * inch,
+        bottomMargin=0.4 * inch,
+        title=f"Merit List {target_date_obj.strftime('%d%b%y').upper()}",
+    )
+
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "MeritTitle",
+        parent=styles["Heading2"],
+        fontName="Helvetica-Bold",
+        fontSize=12,
+        leading=14,
+        spaceAfter=4,
+        alignment=1,
+    )
+    subtitle_style = ParagraphStyle(
+        "MeritSubtitle",
+        parent=styles["Normal"],
+        fontName="Helvetica",
+        fontSize=8.5,
+        leading=10,
+        textColor=colors.HexColor("#4b5563"),
+        spaceAfter=8,
+        alignment=1,
+    )
+
+    date_str = target_date_obj.strftime("%d%b%y").upper()
+    elements = [
+        Paragraph(f"Merit List — {target_date_obj.strftime('%A, %B %d, %Y')}", title_style),
+        Paragraph(f"Management Copy ({date_str}) &bull; Total Rostered Pool: {len(pdf_df)}", subtitle_style),
+        Spacer(1, 2),
+    ]
+
+    # Fit cleanly on one letter page regardless of pool size
+    col_widths = [0.55 * inch, 2.55 * inch, 1.15 * inch, 1.15 * inch, 1.05 * inch, 1.05 * inch]
+    row_count = len(table_data)
+    font_size = 7.5 if row_count <= 58 else 6.8
+    v_pad = 2.2 if row_count <= 58 else 1.5
+
+    tbl = Table(table_data, colWidths=col_widths, repeatRows=1)
+    style_cmds = [
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f2937")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, 0), 8),
+        ("BOTTOMPADDING", (0, 0), (-1, 0), 4),
+        ("TOPPADDING", (0, 0), (-1, 0), 4),
+        ("FONTNAME", (0, 1), (-1, -1), "Helvetica"),
+        ("FONTSIZE", (0, 1), (-1, -1), font_size),
+        ("TOPPADDING", (0, 1), (-1, -1), v_pad),
+        ("BOTTOMPADDING", (0, 1), (-1, -1), v_pad),
+        ("ALIGN", (0, 0), (0, -1), "CENTER"),
+        ("ALIGN", (2, 0), (-1, -1), "CENTER"),
+        ("ALIGN", (1, 0), (1, -1), "LEFT"),
+        ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#d1d5db")),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f9fafb")]),
+    ]
+    for r_idx in group_divider_rows:
+        style_cmds.append(("LINEABOVE", (0, r_idx), (-1, r_idx), 1.1, colors.HexColor("#374151")))
+
+    tbl.setStyle(TableStyle(style_cmds))
+    elements.append(tbl)
+
+    doc.build(elements)
+    return buf.getvalue()
 
 
 def _build_1730_discord_notice(
@@ -700,7 +867,7 @@ def render_1730_roster_expander(
                 else:
                     st.error("Failed to save webhook URL.")
 
-        b_save_doc, b_discord = st.columns(2)
+        b_save_doc, b_pdf, b_discord = st.columns(3)
         with b_save_doc:
             if st.button(
                 f"💾 Save Standalone 17:30 Roster ({target_date_iso})",
@@ -720,6 +887,21 @@ def render_1730_roster_expander(
                     )
                 else:
                     st.error("Failed to save standalone 17:30 roster.")
+
+        with b_pdf:
+            merit_pdf_name = f"Merit List {target_date_obj.strftime('%d%b%y').upper()}.pdf"
+            try:
+                merit_pdf_bytes = _generate_merit_list_pdf(synced_plan, target_date_obj)
+                st.download_button(
+                    label="📥 Export Merit List PDF",
+                    data=merit_pdf_bytes,
+                    file_name=merit_pdf_name,
+                    mime="application/pdf",
+                    use_container_width=True,
+                    key=f"dl_merit_pdf_{target_date_iso}",
+                )
+            except ImportError as e:
+                st.button("📄 Export Merit List PDF", disabled=True, help=str(e), use_container_width=True)
 
         discord_1730_msg = _build_1730_discord_notice(synced_plan, target_dh, wave_specs)
         msg_hash = hashlib.md5(discord_1730_msg.encode("utf-8")).hexdigest()[:10]
