@@ -56,16 +56,16 @@ st.set_page_config(
 
 st.markdown(
     """
-    <style>
-        .block-container {
-            padding-top: 1.5rem;
-            padding-bottom: 1.5rem;
-        }
-        header[data-testid="stHeader"] {
-            height: 2.5rem;
-        }
-    </style>
-    """,
+<style>
+.block-container {
+    padding-top: 2.25rem;
+    padding-bottom: 1.5rem;
+}
+header[data-testid="stHeader"] {
+    height: 2.5rem;
+}
+</style>
+""",
     unsafe_allow_html=True,
 )
 
@@ -73,22 +73,19 @@ st.markdown(
 def _render_brand_header(subtitle: str = ""):
     if JNAL_LOGO_B64:
         sub_html = (
-            f"<div style='color: gray; font-size: 0.9rem;'>{subtitle}</div>"
+            f"<div style='color:gray;font-size:0.9rem;margin-top:0.1rem;'>{subtitle}</div>"
             if subtitle
             else ""
         )
-        st.markdown(
-            f"""
-            <div style="display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.25rem;">
-                <img src="{JNAL_LOGO_B64}" style="height: 44px; width: auto; object-fit: contain;" alt="JNA Logo" />
-                <div>
-                    <div style="font-size: 1.65rem; font-weight: 700; line-height: 1.2;">JNA Operations Command Center</div>
-                    {sub_html}
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
+        html = (
+            "<div style='display:flex;align-items:center;gap:0.75rem;margin-bottom:0.25rem;'>"
+            f"<img src='{JNAL_LOGO_B64}' style='height:44px;width:auto;object-fit:contain;' alt='JNA Logo' />"
+            "<div style='display:flex;flex-direction:column;justify-content:center;'>"
+            "<div style='font-size:1.65rem;font-weight:700;line-height:1.25;'>JNA Operations Command Center</div>"
+            f"{sub_html}"
+            "</div></div>"
         )
+        st.markdown(html, unsafe_allow_html=True)
     else:
         st.markdown("## 🚛 JNA Operations Command Center")
         if subtitle:
@@ -203,7 +200,7 @@ def update_live_roster(
 # ---------------------------------------------------------
 with st.sidebar:
     if JNAL_LOGO_PATH:
-        st.image(JNAL_LOGO_PATH, use_container_width=True)
+        st.image(JNAL_LOGO_PATH, width=130)
     else:
         st.title("🚛 JNA Command Desk")
     st.caption(
