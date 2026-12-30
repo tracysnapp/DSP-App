@@ -3,6 +3,17 @@ import re
 import pandas as pd
 
 
+def _clean_id_str(val) -> str:
+    """Strips trailing .0/.00 float artifacts and whitespace from IDs/case numbers."""
+    if pd.isna(val):
+        return ""
+    s = str(val).strip()
+    if s.upper() in ["NAN", "NONE", "NAT", "NULL", "<NA>"]:
+        return ""
+    s = re.sub(r"\.0+$", "", s)
+    return s
+
+
 def _normalize_driver_tokens(name_str: str) -> str:
     """Normalizes driver name strings into 'first last' lowercase tokens for matching."""
     if pd.isna(name_str) or not str(name_str).strip():
@@ -131,27 +142,17 @@ def process_fleet_data(vans_df):
         None,
     )
 
-    def clean_str(val):
-        if pd.isna(val):
-            return ""
-        s = str(val).strip()
-        if s.endswith(".0"):
-            s = s[:-2]
-        if s.upper() in ["NAN", "NONE", "NAT"]:
-            return ""
-        return s
-
     def clean_status(val):
-        s = clean_str(val).upper()
+        s = _clean_id_str(val).upper()
         return "DOWN" if s == "DOWN" else "UP"
 
     out = pd.DataFrame()
-    out["Van Bumper"] = df[bumper_col].apply(clean_str) if bumper_col else "UNNAMED"
-    out["VIN"] = df[vin_col].apply(clean_str) if vin_col else out["Van Bumper"]
+    out["Van Bumper"] = df[bumper_col].apply(_clean_id_str) if bumper_col else "UNNAMED"
+    out["VIN"] = df[vin_col].apply(_clean_id_str) if vin_col else out["Van Bumper"]
     out["Size Bracket"] = df[st_col].astype(str).str.strip().str.upper() if st_col else "M"
     out["Status"] = df[status_col].apply(clean_status) if status_col else "UP"
-    out["Last Driven"] = df[driven_col].apply(clean_str) if driven_col else ""
-    out["Remarks"] = df[remarks_col].apply(clean_str) if remarks_col else ""
+    out["Last Driven"] = df[driven_col].apply(_clean_id_str) if driven_col else ""
+    out["Remarks"] = df[remarks_col].apply(_clean_id_str) if remarks_col else ""
 
     if "priority_rank" in df.columns:
         out["priority_rank"] = pd.to_numeric(df["priority_rank"], errors="coerce").fillna(10).astype(int)
@@ -160,7 +161,7 @@ def process_fleet_data(vans_df):
 
 
 def process_phone_data(phones_df):
-    """Cleans and standardizes master_phones.xlsx data."""
+    """Cleans and standardizes master_phones.xlsx data, stripping any .0 float artifacts."""
     if phones_df is None or phones_df.empty:
         return pd.DataFrame(columns=["device_clean", "number_clean", "status_clean"])
 
@@ -175,21 +176,15 @@ def process_phone_data(phones_df):
     )
     status_col = next((c for c in df.columns if "status" in str(c).lower()), None)
 
-    def clean_val(val):
-        if pd.isna(val):
-            return ""
-        s = str(val).strip()
-        if s.endswith(".0"):
-            s = s[:-2]
-        if s.upper() in ["NAN", "NONE", "NAT"]:
-            return ""
-        return s
-
-    df["device_clean"] = df[device_col].apply(clean_val)
-    df["number_clean"] = df[num_col].apply(clean_val)
-    df["status_clean"] = df[status_col].astype(str).str.strip().str.upper() if status_col else "ACTIVE"
-
-    return df
+    out = pd.DataFrame()
+    out["device_clean"] = df[device_col].apply(_clean_id_str).astype(str)
+    out["number_clean"] = df[num_col].apply(_clean_id_str).astype(str)
+    out["status_clean"] = (
+        df[status_col].fillna("ACTIVE").astype(str).str.strip().str.upper()
+        if status_col
+        else "ACTIVE"
+    )
+    return out
 
 
 def process_driver_data(drivers_df):
@@ -257,51 +252,65 @@ def process_driver_data(drivers_df):
 
 
 def find_matching_phone(bumper, phone_map):
-    """Auto-pairs van bumper numbers to mobile devices."""
+    """
+    Strictly pairs a van bumper number to its matching ACTIVE mobile device ID
+    (exact string match after stripping '.0' / whitespace, or leading-zero match).
+    Leaves non-matching vans unassigned ('', '').
+    """
     if not phone_map:
         return "", ""
 
-    b_str = str(bumper).strip()
-    if b_str.endswith(".0"):
-        b_str = b_str[:-2]
+    b_str = _clean_id_str(bumper)
+    if not b_str or b_str.upper() == "UNASSIGNED":
+        return "", ""
 
     if b_str in phone_map:
         return b_str, phone_map[b_str]
 
     b_no_zero = b_str.lstrip("0")
-    if b_no_zero in phone_map:
+    if b_no_zero and b_no_zero in phone_map:
         return b_no_zero, phone_map[b_no_zero]
-
-    digits_only = "".join(filter(str.isdigit, b_str))
-    if digits_only and digits_only in phone_map:
-        return digits_only, phone_map[digits_only]
-
-    digits_no_zero = digits_only.lstrip("0")
-    if digits_no_zero and digits_no_zero in phone_map:
-        return digits_no_zero, phone_map[digits_no_zero]
 
     return "", ""
 
 
 def sync_live_roster_phones(roster_df, phones_df):
-    """Re-syncs live roster Phone ID and Phone Number columns whenever the Master Phone Directory updates."""
+    """
+    Re-syncs live roster Phone ID and Phone Number columns whenever the Master Phone Directory updates.
+    Only assigns ACTIVE phones whose ID strictly matches the van bumper number (one-to-one).
+    Unmatched vans are left blank/unassigned until manually selected.
+    """
     if roster_df is None or roster_df.empty or phones_df is None or phones_df.empty:
         return roster_df
 
     p_clean = process_phone_data(phones_df)
     active_p = (
-        p_clean[~p_clean["status_clean"].isin(["INACTIVE", "RETIRED", "DELETED"])]
+        p_clean[p_clean["status_clean"].astype(str).str.upper() == "ACTIVE"]
         if "status_clean" in p_clean.columns
         else p_clean
     )
-    phone_map = dict(zip(active_p["device_clean"], active_p["number_clean"]))
+    phone_map = {
+        _clean_id_str(row["device_clean"]): _clean_id_str(row["number_clean"])
+        for _, row in active_p.iterrows()
+        if _clean_id_str(row["device_clean"])
+    }
 
     updated_roster = roster_df.copy()
+    used_phone_ids = set()
+
     for idx, row in updated_roster.iterrows():
-        bumper = str(row.get("Van Bumper", "")).strip()
-        if bumper and bumper != "UNASSIGNED":
+        bumper = _clean_id_str(row.get("Van Bumper", ""))
+        if bumper and bumper.upper() != "UNASSIGNED":
             pid, pnum = find_matching_phone(bumper, phone_map)
-            updated_roster.at[idx, "Phone ID"] = pid
-            updated_roster.at[idx, "Phone Number"] = pnum
+            if pid and pid not in used_phone_ids:
+                updated_roster.at[idx, "Phone ID"] = pid
+                updated_roster.at[idx, "Phone Number"] = pnum
+                used_phone_ids.add(pid)
+            else:
+                updated_roster.at[idx, "Phone ID"] = ""
+                updated_roster.at[idx, "Phone Number"] = ""
+        else:
+            updated_roster.at[idx, "Phone ID"] = ""
+            updated_roster.at[idx, "Phone Number"] = ""
 
     return updated_roster
