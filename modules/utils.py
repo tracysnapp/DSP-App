@@ -1,6 +1,36 @@
+import base64
 from difflib import SequenceMatcher
+from pathlib import Path
 import re
 import pandas as pd
+
+
+def get_jnal_logo_path() -> str | None:
+    """Finds 'JNAL Logo.png' in the repo root or assets/ folder."""
+    here = Path(__file__).resolve().parent
+    candidates = [
+        here.parent / "JNAL Logo.png",
+        here.parent / "assets" / "JNAL Logo.png",
+        Path("JNAL Logo.png"),
+        Path("assets") / "JNAL Logo.png",
+    ]
+    for p in candidates:
+        if p.exists() and p.is_file():
+            return str(p)
+    return None
+
+
+def get_jnal_logo_base64() -> str:
+    """Returns a base64 data URI for embedding 'JNAL Logo.png' into printable HTML."""
+    logo_path = get_jnal_logo_path()
+    if not logo_path:
+        return ""
+    try:
+        raw = Path(logo_path).read_bytes()
+        encoded = base64.b64encode(raw).decode("ascii")
+        return f"data:image/png;base64,{encoded}"
+    except Exception:
+        return ""
 
 
 def normalize_name(name_str) -> str:
