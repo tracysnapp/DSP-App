@@ -109,7 +109,15 @@ def load_snapshot_file(filename):
     df = load_dataframe_auto(blob_path)
     if not df.empty:
         df_clean = df.fillna("").astype(str)
-        return df_clean.replace(["nan", "NaN", "None", "<NA>"], "")
+        df_clean = df_clean.replace(["nan", "NaN", "None", "<NA>"], "")
+        for col in ["Phone ID", "Phone Number", "Van Bumper"]:
+            if col in df_clean.columns:
+                df_clean[col] = (
+                    df_clean[col]
+                    .str.strip()
+                    .str.replace(r"\.0$", "", regex=True)
+                )
+        return df_clean
     return df
 
 
