@@ -17,7 +17,19 @@ from .common import (
 )
 
 
-def _lookup_van_size_and_phone(van_bumper, fleet_df, phone_map):
+def _get_used_phone_ids(roster_df: pd.DataFrame, exclude_idx=None) -> set:
+    """Returns a set of Phone IDs currently assigned on the roster (optionally excluding one row)."""
+    if roster_df is None or roster_df.empty or "Phone ID" not in roster_df.columns:
+        return set()
+    df = roster_df.drop(index=exclude_idx) if exclude_idx is not None and exclude_idx in roster_df.index else roster_df
+    return {
+        str(p).strip()
+        for p in df["Phone ID"].dropna().tolist()
+        if str(p).strip() and str(p).strip().lower() not in ["nan", "none", "null"]
+    }
+
+
+def _lookup_van_size_and_phone(van_bumper, fleet_df, phone_map, used_phone_ids=None):
     if str(van_bumper).strip() in ["", "UNASSIGNED", "NO VANS AVAILABLE"]:
         return "N/A", "", ""
     fleet_name_col, st_size_col, _ = get_fleet_cols(fleet_df)
@@ -35,7 +47,10 @@ def _lookup_van_size_and_phone(van_bumper, fleet_df, phone_map):
         else "M"
     )
     pid, pnum = find_matching_phone(van_bumper, phone_map)
-    return sel_st, str(pid), str(pnum)
+    pid_str = str(pid).strip() if pid else ""
+    if pid_str and used_phone_ids and pid_str in used_phone_ids:
+        return sel_st, "", ""
+    return sel_st, pid_str, str(pnum) if pid_str else ""
 
 
 def render_live_actions_expander(
@@ -181,8 +196,9 @@ def render_live_actions_expander(
                 if st.button("Confirm Van Reassignment"):
                     target_idx = driver_option_map[van_target_sel]
                     old_van = roster_df.at[target_idx, "Van Bumper"]
+                    used_phone_ids = _get_used_phone_ids(roster_df, exclude_idx=target_idx)
                     sel_st, pid, pnum = _lookup_van_size_and_phone(
-                        new_van_sel, fleet, phone_map
+                        new_van_sel, fleet, phone_map, used_phone_ids=used_phone_ids
                     )
 
                     roster_df.at[target_idx, "Van Bumper"] = str(new_van_sel)
@@ -238,8 +254,9 @@ def render_live_actions_expander(
                 )
 
                 if st.button("Add Sweeper to Roster"):
+                    used_phone_ids = _get_used_phone_ids(roster_df)
                     sel_st, pid, pnum = _lookup_van_size_and_phone(
-                        selected_swp_van, fleet, phone_map
+                        selected_swp_van, fleet, phone_map, used_phone_ids=used_phone_ids
                     )
                     sw_count = (
                         len(
@@ -424,8 +441,9 @@ def render_live_actions_expander(
                 else:
                     chosen_van = "UNASSIGNED"
 
+                used_phone_ids = _get_used_phone_ids(roster_df)
                 sel_st, pid, pnum = _lookup_van_size_and_phone(
-                    chosen_van, fleet, phone_map
+                    chosen_van, fleet, phone_map, used_phone_ids=used_phone_ids
                 )
 
                 try:
