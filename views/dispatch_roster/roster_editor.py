@@ -87,6 +87,17 @@ def render_roster_editor_and_print(phones):
         driver_idx = st.session_state["current_roster"].columns.get_loc("Driver")
         st.session_state["current_roster"].insert(driver_idx + 1, "Helper", "")
 
+    for col in ["Phone ID", "Phone Number", "Van Bumper"]:
+        if col in st.session_state["current_roster"].columns:
+            st.session_state["current_roster"][col] = (
+                st.session_state["current_roster"][col]
+                .fillna("")
+                .astype(str)
+                .str.strip()
+                .str.replace(r"\.0$", "", regex=True)
+                .replace(["nan", "NaN", "None", "<NA>"], "")
+            )
+
     phone_number_lookup = get_active_phone_map(phones)
     active_phones = list(phone_number_lookup.keys())
 
