@@ -16,6 +16,7 @@ from modules.schedule import (
     generate_discord_schedule,
     send_discord_webhook,
 )
+from modules.schedule.rotation import find_locked_day_score_warnings
 from views.scheduler.common import (
     DAY_PREFIXES,
     DEFAULT_EXPECTED_ROUTES,
@@ -403,6 +404,26 @@ def render_weekly_grid_tab(
 
     if week_sched_df.empty:
         return
+
+    locked_score_warnings = find_locked_day_score_warnings(
+        schedule_df=week_sched_df,
+        day_headers=day_headers,
+        expected_routes_dict=expected_routes_dict,
+        drivers_df=drivers_df,
+        standing_rules_dict=standing_rules,
+        attendance_log_df=att_df,
+    )
+    if locked_score_warnings:
+        warn_lines = [
+            f"• **{w['driver_name']}** on **{w['day']}** ({w['shift']}) — "
+            f"Score **{w['score']:.1f}** vs. cutoff **{w['cutoff_score']:.1f}** "
+            f"(Merit Rank **#{w['rank']} / {w['cap']}** buffered cap)"
+            for w in locked_score_warnings
+        ]
+        st.warning(
+            "⚠️ **Locked Day Score Warning — Would Have Lost Shift on Merit:**\n"
+            + "\n".join(warn_lines)
+        )
 
     week_sched_df["Rule Basis"] = week_sched_df["Driver Name"].apply(
         lambda n: format_rule_basis_from_constraints(constraints_lookup.get(str(n).strip().lower()))
