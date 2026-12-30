@@ -405,29 +405,10 @@ def render_weekly_grid_tab(
     if week_sched_df.empty:
         return
 
-    locked_score_warnings = find_locked_day_score_warnings(
-        schedule_df=week_sched_df,
-        day_headers=day_headers,
-        expected_routes_dict=expected_routes_dict,
-        drivers_df=drivers_df,
-        standing_rules_dict=standing_rules,
-        attendance_log_df=att_df,
-    )
-    if locked_score_warnings:
-        warn_lines = [
-            f"• **{w['driver_name']}** on **{w['day']}** ({w['shift']}) — "
-            f"Score **{w['score']:.1f}** vs. cutoff **{w['cutoff_score']:.1f}** "
-            f"(Merit Rank **#{w['rank']} / {w['cap']}** buffered cap)"
-            for w in locked_score_warnings
-        ]
-        st.warning(
-            "⚠️ **Locked Day Score Warning — Would Have Lost Shift on Merit:**\n"
-            + "\n".join(warn_lines)
-        )
-
     week_sched_df["Rule Basis"] = week_sched_df["Driver Name"].apply(
         lambda n: format_rule_basis_from_constraints(constraints_lookup.get(str(n).strip().lower()))
     )
+    # Initial counts before editor renders
     week_sched_df["Total Shifts"] = week_sched_df[day_headers].isin(WORK_CODES).sum(axis=1)
     week_sched_df["OT Alert"] = week_sched_df["Total Shifts"].apply(
         lambda cnt: "⚠️ OT (>40h)" if cnt > 4 else ""
@@ -450,6 +431,33 @@ def render_weekly_grid_tab(
         hide_index=True,
         key=f"sched_editor_{week_key}",
     )
+
+    # Recalculate Total Shifts, OT Alert, and Locked Day Warnings live from edited_sched
+    edited_sched = edited_sched.copy()
+    edited_sched["Total Shifts"] = edited_sched[day_headers].isin(WORK_CODES).sum(axis=1)
+    edited_sched["OT Alert"] = edited_sched["Total Shifts"].apply(
+        lambda cnt: "⚠️ OT (>40h)" if cnt > 4 else ""
+    )
+
+    locked_score_warnings = find_locked_day_score_warnings(
+        schedule_df=edited_sched,
+        day_headers=day_headers,
+        expected_routes_dict=expected_routes_dict,
+        drivers_df=drivers_df,
+        standing_rules_dict=standing_rules,
+        attendance_log_df=att_df,
+    )
+    if locked_score_warnings:
+        warn_lines = [
+            f"• **{w['driver_name']}** on **{w['day']}** ({w['shift']}) — "
+            f"Score **{w['score']:.1f}** vs. cutoff **{w['cutoff_score']:.1f}** "
+            f"(Merit Rank **#{w['rank']} / {w['cap']}** buffered cap)"
+            for w in locked_score_warnings
+        ]
+        st.warning(
+            "⚠️ **Locked Day Score Warning — Would Have Lost Shift on Merit:**\n"
+            + "\n".join(warn_lines)
+        )
 
     blackout_overrides = []
     for _, r_chk in edited_sched.iterrows():
@@ -504,7 +512,20 @@ def render_weekly_grid_tab(
 
     if save_sched_btn:
         save_cols = ["Driver Name"] + day_headers
-        if save_weekly_schedule_to_storage(edited_sched[save_cols], year=yr, week_num=wk_num):
+        save_df = edited_sched[save_cols].copy()
+        # Preserve intentional manual clears of locked days as "Off" so standing rules don't refill them
+        for idx_s, r_s in save_df.iterrows():
+            d_nm = str(r_s.get("Driver Name", "")).strip()
+            c_info = constraints_lookup.get(d_nm.lower())
+            if not c_info:
+                continue
+            fixed_map = c_info.get("fixed_shifts", {})
+            for dh in day_headers:
+                d_pref = dh.split()[0]
+                if d_pref in fixed_map and str(r_s.get(dh, "")).strip() == "":
+                    save_df.at[idx_s, dh] = "Off"
+
+        if save_weekly_schedule_to_storage(save_df, year=yr, week_num=wk_num):
             invalidate_scheduler_caches()
             log_dispatch_action(
                 f"Saved weekly schedule for {week_key}.",
