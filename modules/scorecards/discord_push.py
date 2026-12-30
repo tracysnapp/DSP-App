@@ -460,7 +460,33 @@ def push_weekly_scorecards_to_discord(
                     if member_warn:
                         failed.append(f"{matched_name}: {member_warn}")
 
-                post_scorecard_to_thread(bot_token=token, thread_id=thread_id, message_text=msg_text)
+                try:
+                    post_scorecard_to_thread(bot_token=token, thread_id=thread_id, message_text=msg_text)
+                except requests.exceptions.HTTPError as http_err:
+                    status_code = http_err.response.status_code if http_err.response is not None else None
+                    if status_code == 404:
+                        dead_thread_id = thread_id
+                        candidate_id = existing_threads.get(expected_thread_key)
+                        if candidate_id and candidate_id != dead_thread_id:
+                            thread_id = candidate_id
+                        else:
+                            thread_id, member_warn = create_private_scorecard_thread(
+                                bot_token=token,
+                                channel_id=chan_id,
+                                driver_name=matched_name,
+                                discord_user_id=discord_id,
+                            )
+                            existing_threads[expected_thread_key] = str(thread_id)
+                            created_threads += 1
+                            if member_warn:
+                                failed.append(f"{matched_name}: {member_warn}")
+
+                        roster.loc[match_mask, "Scorecard_Thread_ID"] = str(thread_id)
+                        roster_dirty = True
+                        post_scorecard_to_thread(bot_token=token, thread_id=thread_id, message_text=msg_text)
+                    else:
+                        raise
+
                 roster.loc[match_mask, "Last_Scorecard_Week_Sent"] = target_week
                 roster_dirty = True
                 sent_count += 1
