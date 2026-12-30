@@ -104,6 +104,8 @@ def calculate_unified_scorecard(
     summary["incident_penalty"] = 0.0
     summary["rescue_received_penalty"] = 0.0
     summary["rescue_performed_bonus"] = 0.0
+    summary["pace_penalty"] = 0.0
+    summary["pace_bonus"] = 0.0
     summary["CDF_Count"] = 0
     summary["Concessions_Count"] = 0
     summary["RTS_Count"] = 0
@@ -266,6 +268,41 @@ def calculate_unified_scorecard(
                 for pc in pace_cols:
                     summary.loc[idx, pc] = matched_row.get(pc, float("nan"))
 
+    # Calculate Pace Bonus & Penalty from Cortex Itinerary Averages
+    for idx, row in summary.iterrows():
+        rt_cnt = pd.to_numeric(row.get("Itin_Routes_Count"), errors="coerce")
+        if pd.isna(rt_cnt) or rt_cnt < 1:
+            continue
+
+        avg_ot = pd.to_numeric(row.get("Avg_Overtime_Min"), errors="coerce")
+        avg_dep_diff = pd.to_numeric(row.get("Avg_Dep_Diff_Min"), errors="coerce")
+        avg_stem_diff = pd.to_numeric(row.get("Avg_Outbound_Stem_Diff_Min"), errors="coerce")
+
+        p_bonus = 0.0
+        p_penalty = 0.0
+
+        if pd.notna(avg_ot):
+            if avg_ot <= -30.0:
+                p_bonus = 3.0
+            elif avg_ot <= -15.0:
+                p_bonus = 1.5
+            elif avg_ot > 45.0:
+                p_penalty += 9.0
+            elif avg_ot > 30.0:
+                p_penalty += 6.0
+            elif avg_ot > 15.0:
+                p_penalty += 3.0
+
+        # Slow roll-out penalty: adjusted outbound stem diff > +10 min after removing station delay
+        if pd.notna(avg_stem_diff):
+            station_delay = max(0.0, float(avg_dep_diff)) if pd.notna(avg_dep_diff) else 0.0
+            adj_stem_diff = float(avg_stem_diff) - station_delay
+            if adj_stem_diff > 10.0:
+                p_penalty += 2.0
+
+        summary.loc[idx, "pace_bonus"] = p_bonus
+        summary.loc[idx, "pace_penalty"] = min(11.0, p_penalty)
+
     incidents_df = load_local_incidents_log()
     summary["Recognition_Eligible"] = True
     summary["Ineligibility_Reason"] = "Eligible"
@@ -378,8 +415,13 @@ def calculate_unified_scorecard(
     ).clip(lower=0.5, upper=1.25)
     summary["Normalized_Penalty"] = summary["Total_Raw_Penalty"] * summary["Volume_Exposure_Factor"]
 
+    # Pace_Penalty and Pace_Bonus are already per-route averages, so apply directly
     summary["Granular_Quality_Score"] = (
-        100.0 - summary["Normalized_Penalty"] + summary["rescue_performed_bonus"]
+        100.0
+        - summary["Normalized_Penalty"]
+        - summary["pace_penalty"]
+        + summary["pace_bonus"]
+        + summary["rescue_performed_bonus"]
     ).clip(lower=0.0, upper=100.0)
     summary["Unified_Composite_Score"] = (0.60 * summary["Overall Score"]) + (
         0.40 * summary["Granular_Quality_Score"]
@@ -394,6 +436,8 @@ def calculate_unified_scorecard(
             "dvic_penalty": "DVIC_Penalty",
             "incident_penalty": "Incident_Penalty",
             "rescue_received_penalty": "Rescue_Penalty",
+            "pace_penalty": "Pace_Penalty",
+            "pace_bonus": "Pace_Bonus",
         }
     )
 
