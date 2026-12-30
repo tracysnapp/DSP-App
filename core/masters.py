@@ -90,7 +90,10 @@ def load_local_phones() -> pd.DataFrame:
 
 @st.cache_data(ttl=60, show_spinner=False)
 def load_local_drivers() -> pd.DataFrame:
-    df = load_dataframe_auto(MASTER_DRIVERS_PATH)
+    df = load_dataframe_auto(
+        MASTER_DRIVERS_PATH,
+        dtype={"Discord_ID": str, "Scorecard_Thread_ID": str},
+    )
     if not df.empty:
         try:
             from modules.fleet import process_driver_data
