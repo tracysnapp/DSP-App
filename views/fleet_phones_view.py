@@ -1,3 +1,4 @@
+import re
 import pandas as pd
 import streamlit as st
 from engine import (
@@ -9,6 +10,15 @@ from engine import (
     safe_save_dataframe,
 )
 from modules.fleet import process_fleet_data, process_phone_data, sync_live_roster_phones
+
+
+def _strip_dot_zero(val) -> str:
+    if pd.isna(val):
+        return ""
+    s = str(val).strip()
+    if s.upper() in ["NAN", "NONE", "NAT", "NULL", "<NA>"]:
+        return ""
+    return re.sub(r"\.0+$", "", s)
 
 
 def render_fleet_tab():
@@ -28,6 +38,13 @@ def render_fleet_tab():
         phones_df = load_local_phones()
         if phones_df is None:
             phones_df = pd.DataFrame(columns=["device_clean", "number_clean", "status_clean"])
+        st.session_state["phones_df"] = phones_df
+
+    # Normalize phone IDs immediately so case numbers never display as XX.0
+    if not phones_df.empty and "device_clean" in phones_df.columns:
+        phones_df = phones_df.copy()
+        phones_df["device_clean"] = phones_df["device_clean"].apply(_strip_dot_zero).astype(str)
+        phones_df["number_clean"] = phones_df["number_clean"].apply(_strip_dot_zero).astype(str)
         st.session_state["phones_df"] = phones_df
 
     # Top KPI Bar
@@ -208,6 +225,8 @@ def render_fleet_tab():
                     st.error("Failed to save imported phone directory to storage.")
 
         display_phones = phones_df[["device_clean", "number_clean", "status_clean"]].copy()
+        display_phones["device_clean"] = display_phones["device_clean"].apply(_strip_dot_zero).astype(str)
+        display_phones["number_clean"] = display_phones["number_clean"].apply(_strip_dot_zero).astype(str)
         display_phones.columns = ["Device / Van ID", "Phone Number", "Status"]
 
         if phone_filter != "All" and not display_phones.empty:
@@ -239,12 +258,17 @@ def render_fleet_tab():
                     "Phone Number": "number_clean",
                     "Status": "status_clean",
                 }
-            )
+            ).copy()
+            save_ready["device_clean"] = save_ready["device_clean"].apply(_strip_dot_zero).astype(str)
+            save_ready["number_clean"] = save_ready["number_clean"].apply(_strip_dot_zero).astype(str)
+            save_ready["status_clean"] = save_ready["status_clean"].fillna("ACTIVE").astype(str).str.strip().str.upper()
+
             if phone_filter != "All":
                 full_p = phones_df[["device_clean", "number_clean", "status_clean"]].copy()
+                full_p["device_clean"] = full_p["device_clean"].apply(_strip_dot_zero).astype(str)
                 for _, row in save_ready.iterrows():
-                    dev_id = str(row["device_clean"]).strip()
-                    m = full_p["device_clean"].astype(str).str.strip() == dev_id
+                    dev_id = _strip_dot_zero(row["device_clean"])
+                    m = full_p["device_clean"] == dev_id
                     if m.any():
                         full_p.loc[m, "number_clean"] = row["number_clean"]
                         full_p.loc[m, "status_clean"] = row["status_clean"]
