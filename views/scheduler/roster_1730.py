@@ -196,6 +196,7 @@ def _compute_1730_roster_plan(
             "30d Att Penalty": att_pen,
             "Effective Score": effective_score,
             "_is_locked": 1 if (is_locked or curr_code == "ORE") else 0,
+            "_is_rule_locked": 1 if is_locked else 0,
             "_bounce_prot": 1 if is_bounce_protected else 0,
             "Priority Reason": ", ".join(reasons) if reasons else "Performance Rank",
         }
@@ -212,6 +213,17 @@ def _compute_1730_roster_plan(
 
     if route_pool_candidates:
         cand_df = pd.DataFrame(route_pool_candidates)
+
+        # Compute merit-only rank (ignoring _is_locked) to flag locked drivers who would lose a route
+        merit_df = cand_df.sort_values(
+            by=["_bounce_prot", "Effective Score", "Other Shifts", "Driver Name"],
+            ascending=[False, False, True, True],
+        ).reset_index(drop=True)
+        merit_rank_map = {
+            row["Driver Name"]: idx + 1 for idx, row in merit_df.iterrows()
+        }
+        cand_df["Merit Rank"] = cand_df["Driver Name"].map(merit_rank_map)
+
         cand_df = cand_df.sort_values(
             by=[
                 "_is_locked",
@@ -232,6 +244,16 @@ def _compute_1730_roster_plan(
         new_statuses, assigned_waves, assigned_shows = [], [], []
         for idx in range(len(cand_df)):
             orig_status = str(cand_df.at[idx, "Current Status"]).strip()
+            is_rule_locked = int(cand_df.at[idx, "_is_rule_locked"]) == 1
+            m_rank = int(cand_df.at[idx, "Merit Rank"])
+
+            if is_rule_locked and m_rank > confirmed_routes:
+                warn_tag = f"⚠️ Locked Override (Merit #{m_rank} — Would Lose Day)"
+                existing_reason = str(cand_df.at[idx, "Priority Reason"]).strip()
+                cand_df.at[idx, "Priority Reason"] = (
+                    f"{warn_tag}, {existing_reason}" if existing_reason else warn_tag
+                )
+
             if idx < confirmed_routes:
                 new_statuses.append("ORE" if orig_status == "ORE" else "Driver")
                 w_val, s_val = (
@@ -256,6 +278,7 @@ def _compute_1730_roster_plan(
 
     if ore_rider_candidates:
         rider_df = pd.DataFrame(ore_rider_candidates).sort_values(by=["Driver Name"]).reset_index(drop=True)
+        rider_df["Merit Rank"] = None
         rider_df["Proposed Shift"] = "ORE - Rider"
         rider_df["Wave Time"] = first_wave_time
         rider_df["Show Time"] = first_wave_show
@@ -579,6 +602,19 @@ def render_1730_roster_expander(
             st.caption(
                 f"💾 Standalone 17:30 document: `{get_1730_roster_path(target_date_iso)}`"
                 " (Weekly schedule grid is never overwritten)."
+            )
+
+        locked_override_df = base_plan_df[
+            base_plan_df["Priority Reason"].astype(str).str.contains("Would Lose Day", na=False)
+        ]
+        if not locked_override_df.empty:
+            flagged_list = ", ".join(
+                f"**{r['Driver Name']}** (Net Rank: {r['Effective Score']})"
+                for _, r in locked_override_df.iterrows()
+            )
+            st.warning(
+                f"⚠️ **Locked Day Warning — Would Have Lost Route on Score:** {flagged_list}. "
+                "These drivers kept a slot solely due to a Locked Standing Rule."
             )
 
         m1, m2, m3, m4, m5, m6 = st.columns(6)
