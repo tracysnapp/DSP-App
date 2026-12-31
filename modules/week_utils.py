@@ -4,10 +4,21 @@ import pandas as pd
 from engine import get_local_date
 
 
+def _year_base_week(yr: int) -> int:
+    """
+    2026 and earlier counted the partial week containing Jan 1 as Week 1
+    (making Dec 27, 2026 - Jan 2, 2027 = 2026 Week 53).
+    Starting in 2027, the first full Sunday-start week (Jan 3 - Jan 9, 2027) is Week 01.
+    """
+    if yr >= 2027:
+        return 1
+    year_start = datetime.date(yr, 1, 1)
+    return 1 if year_start.weekday() == 6 else 2
+
+
 def get_amazon_week_details(ref_date: datetime.date = None):
     """
     Calculates Amazon Sunday-Saturday week year, week number, date list, headers, and range label.
-    The first full Sunday-start week of the year is Week 01 (e.g., Jan 3 - Jan 9, 2027).
     """
     if ref_date is None:
         ref_date = get_local_date()
@@ -30,9 +41,9 @@ def get_amazon_week_details(ref_date: datetime.date = None):
             days=(6 - prev_year_start.weekday()) % 7
         )
         amazon_year = prev_year
-        week_num = ((week_start - prev_first_sun).days // 7) + 1
+        week_num = ((week_start - prev_first_sun).days // 7) + _year_base_week(prev_year)
     else:
-        week_num = ((week_start - first_sunday).days // 7) + 1
+        week_num = ((week_start - first_sunday).days // 7) + _year_base_week(amazon_year)
 
     day_dates = [week_start + datetime.timedelta(days=i) for i in range(7)]
     day_headers = [d.strftime("%a %d %b") for d in day_dates]
