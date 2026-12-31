@@ -125,8 +125,11 @@ def render_rescues_tab():
 
     display_df = rescues_df.copy()
     if search_q:
-        mask = display_df.apply(
-            lambda r: search_q in " ".join(r.astype(str).values).lower(), axis=1
+        mask = (
+            display_df.fillna("")
+            .astype(str)
+            .apply(lambda col: col.str.contains(search_q, case=False, na=False, regex=False))
+            .any(axis=1)
         )
         display_df = display_df[mask]
 
@@ -146,7 +149,7 @@ def render_rescues_tab():
             for _, r in recent_df.iterrows():
                 r_driver = str(r.get("Rescued Driver", "")).strip()
                 p_driver = str(r.get("Rescuer Driver", "")).strip()
-                is_pen = bool(r.get("Penalize Rescued", False))
+                is_pen = pd.notna(r.get("Penalize Rescued")) and bool(r.get("Penalize Rescued"))
                 is_sweeper = "sweeper" in str(r.get("Rescuer Type", "")).lower()
 
                 if r_driver:
@@ -208,10 +211,11 @@ def render_rescues_tab():
                 st.markdown("<div style='padding-top: 1.7rem;'></div>", unsafe_allow_html=True)
                 edit_penalize = st.checkbox(
                     "Deduct 5 pts from Rescued",
-                    value=bool(sel_row.get("Penalize Rescued", False)),
+                    value=pd.notna(sel_row.get("Penalize Rescued")) and bool(sel_row.get("Penalize Rescued")),
                 )
 
-            edit_notes = st.text_input("Notes", value=str(sel_row.get("Notes", "")))
+            raw_notes = sel_row.get("Notes", "")
+            edit_notes = st.text_input("Notes", value="" if pd.isna(raw_notes) else str(raw_notes))
 
             btn_col1, btn_col2 = st.columns(2)
             with btn_col1:
