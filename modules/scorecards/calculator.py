@@ -9,7 +9,12 @@ from engine import (
     safe_save_dataframe,
 )
 
-from .common import _filter_penalized_rescues, find_best_driver_match, normalize_name
+from .common import (
+    _amazon_week_to_month_info,
+    _filter_penalized_rescues,
+    find_best_driver_match,
+    normalize_name,
+)
 from .itineraries import parse_itinerary_files
 
 
@@ -368,34 +373,46 @@ def calculate_unified_scorecard(
 
     rescues_df = load_local_rescues_log()
     if rescues_df is not None and not rescues_df.empty:
+        # Filter rescues strictly to the target Amazon week
+        w_start = w_end = None
+        if expected_week_str:
+            _, _, w_start, w_end = _amazon_week_to_month_info(expected_week_str)
+
+        if w_start and w_end and "Date" in rescues_df.columns:
+            r_dates = pd.to_datetime(rescues_df["Date"], errors="coerce").dt.date
+            rescues_df = rescues_df[(r_dates >= w_start) & (r_dates <= w_end)].copy()
+
+    if rescues_df is not None and not rescues_df.empty:
         for idx, row in summary.iterrows():
             d_name = row["Driver Name"]
 
-            matched_rescued = rescues_df[
-                rescues_df["Rescued Driver"].apply(lambda x: find_best_driver_match(x, [d_name]) == d_name)
-            ]
-            if not matched_rescued.empty:
-                penalized_rescues = _filter_penalized_rescues(matched_rescued)
-                rescue_count = len(penalized_rescues)
-                if rescue_count > 0:
-                    summary.loc[idx, "Times Rescued"] = rescue_count
-                    summary.loc[idx, "rescue_received_penalty"] = float(rescue_count * 5.0)
+            if "Rescued Driver" in rescues_df.columns:
+                matched_rescued = rescues_df[
+                    rescues_df["Rescued Driver"].apply(lambda x: find_best_driver_match(x, [d_name]) == d_name)
+                ]
+                if not matched_rescued.empty:
+                    penalized_rescues = _filter_penalized_rescues(matched_rescued)
+                    rescue_count = len(penalized_rescues)
+                    if rescue_count > 0:
+                        summary.loc[idx, "Times Rescued"] = rescue_count
+                        summary.loc[idx, "rescue_received_penalty"] = float(rescue_count * 5.0)
 
-            matched_rescuer = rescues_df[
-                rescues_df["Rescuer Driver"].apply(lambda x: find_best_driver_match(x, [d_name]) == d_name)
-            ]
-            if not matched_rescuer.empty:
-                if "Rescuer Type" in matched_rescuer.columns:
-                    eligible_rescues = matched_rescuer[
-                        ~matched_rescuer["Rescuer Type"].astype(str).str.lower().str.contains("sweeper", na=False)
-                    ]
-                    performed_count = len(eligible_rescues)
-                else:
-                    performed_count = len(matched_rescuer)
+            if "Rescuer Driver" in rescues_df.columns:
+                matched_rescuer = rescues_df[
+                    rescues_df["Rescuer Driver"].apply(lambda x: find_best_driver_match(x, [d_name]) == d_name)
+                ]
+                if not matched_rescuer.empty:
+                    if "Rescuer Type" in matched_rescuer.columns:
+                        eligible_rescues = matched_rescuer[
+                            ~matched_rescuer["Rescuer Type"].astype(str).str.lower().str.contains("sweeper", na=False)
+                        ]
+                        performed_count = len(eligible_rescues)
+                    else:
+                        performed_count = len(matched_rescuer)
 
-                if performed_count > 0:
-                    summary.loc[idx, "Rescues Performed"] = performed_count
-                    summary.loc[idx, "rescue_performed_bonus"] = float(performed_count * 5.0)
+                    if performed_count > 0:
+                        summary.loc[idx, "Rescues Performed"] = performed_count
+                        summary.loc[idx, "rescue_performed_bonus"] = float(performed_count * 5.0)
 
     summary["Total_Raw_Penalty"] = (
         summary["cdf_penalty"]
