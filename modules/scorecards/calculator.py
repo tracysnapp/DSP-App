@@ -333,36 +333,32 @@ def calculate_unified_scorecard(
 
                 for _, inc in driver_incs.iterrows():
                     sev_str = str(inc["Severity"]).upper()
-
-                    if "MINOR" in sev_str:
-                        total_inc_penalty += 3.0
-                    elif "MODERATE" in sev_str:
-                        total_inc_penalty += 6.0
-                    elif "SEVERE" in sev_str:
-                        total_inc_penalty += 10.0
-                    elif "CRITICAL" in sev_str:
-                        total_inc_penalty += 15.0
-
                     inc_date = inc["Parsed_Date"]
+
                     if pd.notna(inc_date):
                         if getattr(inc_date, "tzinfo", None) is not None:
                             inc_date = inc_date.tz_localize(None)
                         diff_days = (now_local - inc_date).days
 
                         if "MINOR" in sev_str and diff_days <= 7:
+                            total_inc_penalty += 3.0
                             ineligible = True
                             reason = "Ineligible: Minor incident within past week"
                         elif "MODERATE" in sev_str and diff_days <= 14:
+                            total_inc_penalty += 6.0
                             ineligible = True
                             reason = "Ineligible: Moderate incident within past 2 weeks"
                         elif "SEVERE" in sev_str and diff_days <= 30:
+                            total_inc_penalty += 10.0
                             ineligible = True
                             reason = "Ineligible: Severe incident within past month"
                         elif "CRITICAL" in sev_str:
+                            total_inc_penalty += 15.0
                             ineligible = True
                             reason = "Permanently Ineligible (Critical incident on record)"
                     else:
                         if "CRITICAL" in sev_str:
+                            total_inc_penalty += 15.0
                             ineligible = True
                             reason = "Permanently Ineligible (Critical incident on record)"
 
