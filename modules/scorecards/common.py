@@ -83,7 +83,7 @@ def _amazon_week_to_month_info(week_str):
 
     jan1 = datetime.date(yr, 1, 1)
     first_sun = jan1 + datetime.timedelta(days=(6 - jan1.weekday()) % 7)
-    base_week = 1 if jan1.weekday() == 6 else 2
+    base_week = 1 if (yr >= 2027 or jan1.weekday() == 6) else 2
 
     week_start = first_sun + datetime.timedelta(weeks=(wk - base_week))
     week_end = week_start + datetime.timedelta(days=6)
