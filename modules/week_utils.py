@@ -7,8 +7,7 @@ from engine import get_local_date
 def get_amazon_week_details(ref_date: datetime.date = None):
     """
     Calculates Amazon Sunday-Saturday week year, week number, date list, headers, and range label.
-    Amazon counts the partial/opening week containing Jan 1 as Week 1, so the first full
-    Sunday-start week of the year is Week 2.
+    The first full Sunday-start week of the year is Week 01 (e.g., Jan 3 - Jan 9, 2027).
     """
     if ref_date is None:
         ref_date = get_local_date()
@@ -31,11 +30,9 @@ def get_amazon_week_details(ref_date: datetime.date = None):
             days=(6 - prev_year_start.weekday()) % 7
         )
         amazon_year = prev_year
-        prev_base = 1 if prev_year_start.weekday() == 6 else 2
-        week_num = ((week_start - prev_first_sun).days // 7) + prev_base
+        week_num = ((week_start - prev_first_sun).days // 7) + 1
     else:
-        base_week = 1 if year_start.weekday() == 6 else 2
-        week_num = ((week_start - first_sunday).days // 7) + base_week
+        week_num = ((week_start - first_sunday).days // 7) + 1
 
     day_dates = [week_start + datetime.timedelta(days=i) for i in range(7)]
     day_headers = [d.strftime("%a %d %b") for d in day_dates]
